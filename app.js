@@ -1,0 +1,737 @@
+'use strict';
+/* 画面の動き（撮影 → 四隅 → 仕上がり → 入力 → 保存、一覧、設定） */
+
+const APP_VERSION = '0.1.0';
+const JPEG_QUALITY = 0.92;
+const DEFAULT_SETTINGS = {
+  categories: ['仕入高', '荷造運賃', '消耗品費', '旅費交通費', '通信費', '雑費'],
+  blurThreshold: 30,
+  lastMode: 'auto',
+  lastStrength: 50,
+  lastCategory: '',
+};
+
+const $ = sel => document.querySelector(sel);
+const state = {
+  screen: 'home',
+  settings: null,
+  cap: null,      // 撮影〜加工中のデータ
+  form: null,     // 入力画面のデータ
+  formUrl: null,
+  listMonth: null,
+  listUrls: [],
+};
+let cornerEditor, resultZoom, viewerZoom, viewerUrl = null;
+
+// ---------- 小さな道具 ----------
+function pad2(n) { return String(n).padStart(2, '0'); }
+function todayStr() {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+function ymOf(date) { return date.slice(0, 7); }
+function yen(n) { return '¥' + Number(n || 0).toLocaleString('ja-JP'); }
+function parseAmount(s) {
+  s = String(s || '')
+    .replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+    .replace(/[^0-9]/g, '');
+  return s ? parseInt(s, 10) : null;
+}
+function fmtAmountInput(s) { const n = parseAmount(s); return n === null ? '' : n.toLocaleString('ja-JP'); }
+function newId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+function jpDate(date) {
+  const d = new Date(date + 'T00:00:00');
+  const w = '日月火水木金土'[d.getDay()];
+  return `${d.getMonth() + 1}月${d.getDate()}日(${w})`;
+}
+// 画面に「処理中」を描かせてから重い処理に入るための待ち
+function paint() { return new Promise(r => requestAnimationFrame(() => setTimeout(r, 30))); }
+function busy(text) {
+  if (text) { $('#busyText').textContent = text; $('#busy').hidden = false; }
+  else $('#busy').hidden = true;
+}
+let toastTimer = null;
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+}
+function showError(err, what) {
+  console.error(err);
+  const msg = err && err.message ? err.message : String(err);
+  let hint = '';
+  if (/quota|容量/i.test(msg)) hint = '\n\niPhoneの空き容量が足りない可能性があります。';
+  alert(`${what}に失敗しました。\n${msg}${hint}`);
+}
+
+// ---------- 設定 ----------
+async function loadSettings() {
+  const s = {};
+  for (const k of Object.keys(DEFAULT_SETTINGS)) {
+    s[k] = await DB.getSetting(k, JSON.parse(JSON.stringify(DEFAULT_SETTINGS[k])));
+  }
+  state.settings = s;
+}
+function setSetting(k, v) {
+  state.settings[k] = v;
+  return DB.setSetting(k, v).catch(e => console.error(e));
+}
+
+// ---------- 画面の切り替え ----------
+const SCREENS = {
+  home:     { title: '領収書スキャン', tab: 'home' },
+  corners:  { title: '四隅を合わせる', back: true, flow: true },
+  result:   { title: '仕上がりの確認', back: true, flow: true },
+  form:     { title: '内容の入力', back: true, flow: true },
+  list:     { title: '領収書の一覧', tab: 'list' },
+  settings: { title: '設定', tab: 'settings' },
+};
+function show(name, title) {
+  const conf = SCREENS[name];
+  document.querySelectorAll('.screen').forEach(s => s.classList.toggle('active', s.id === 'scr-' + name));
+  state.screen = name;
+  $('#title').textContent = title || conf.title;
+  $('#backBtn').hidden = !conf.back;
+  document.body.classList.toggle('flow', !!conf.flow);
+  document.querySelectorAll('#tabbar button').forEach(b => b.classList.toggle('on', b.dataset.tab === conf.tab));
+  $('#main').scrollTop = 0;
+}
+
+async function openTab(tab) {
+  try {
+    if (tab === 'home') await renderHome();
+    if (tab === 'list') await renderList();
+    if (tab === 'settings') renderSettings();
+  } catch (e) { showError(e, '表示'); }
+  show(tab);
+}
+
+async function goBack() {
+  const cap = state.cap;
+  switch (state.screen) {
+    case 'corners':
+      if (cap && cap.purpose === 'redo') { discardCap(); openForm(); }
+      else if (confirm('撮影した写真を使わずに戻りますか？')) { discardCap(); state.form = null; await openTab('home'); }
+      break;
+    case 'result':
+      show('corners');
+      await paint();
+      cornerEditor.resize();
+      break;
+    case 'form':
+      if (state.form && state.form.mode === 'new') { readForm(); show('result'); resultZoom.fit(); }
+      else {
+        readForm();
+        if (isFormDirty() && !confirm('変更を保存せずに戻りますか？')) return;
+        closeForm();
+        await openTab('list');
+      }
+      break;
+  }
+}
+
+// ---------- 撮影 ----------
+async function onFilePicked(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  busy('写真を読み込んでいます…');
+  await paint();
+  try {
+    // iPhone では選んだファイルが後で読めなくなることがあるので、すぐに中身を取り出す
+    const buf = await file.arrayBuffer();
+    const origBlob = new Blob([buf], { type: file.type || 'image/jpeg' });
+    state.form = null;
+    await startCapture({ origBlob, purpose: 'new' });
+  } catch (e) {
+    showError(e, '写真の読み込み');
+  } finally {
+    input.value = '';
+    busy(false);
+  }
+}
+
+async function startCapture({ origBlob, purpose, recordId, edit }) {
+  discardCap();
+  const { src, preview } = await Imaging.decodePhoto(origBlob);
+  let corners = edit && edit.corners, found = true;
+  if (!corners) {
+    corners = Imaging.detectQuad(preview);
+    if (!corners) { found = false; corners = Imaging.defaultQuad(); }
+  }
+  state.cap = {
+    id: newId(), origBlob, src, preview, corners, purpose, recordId,
+    mode: (edit && edit.mode) || state.settings.lastMode,
+    strength: edit && edit.strength != null ? edit.strength : state.settings.lastStrength,
+    rotation: (edit && edit.rotation) || 0,
+  };
+  $('#cornerHint').textContent = found
+    ? '●を指で動かして、領収書の四隅に合わせてください'
+    : '⚠️ 四隅を自動で見つけられませんでした。●を指で動かして合わせてください';
+  show('corners');
+  await paint();
+  cornerEditor.load(preview, corners);
+}
+
+function discardCap() {
+  const c = state.cap;
+  if (!c) return;
+  if (c.preview) Imaging.freeCanvas(c.preview);
+  if (c.outUrl) URL.revokeObjectURL(c.outUrl);
+  state.cap = null;
+  resultZoom.clear();
+}
+
+// 四隅を決めて補正
+async function confirmCorners() {
+  const cap = state.cap;
+  if (!cap) return;
+  cap.corners = Imaging.normalizeQuad(cornerEditor.corners);
+  busy('真上から見た形に補正しています…');
+  await paint();
+  try {
+    cap.warped = null; cap.enh = null; cap.enhKey = null;
+    cap.warped = Imaging.warpFull(cap.src, cap.corners);
+    busy('文字をくっきりさせています…');
+    await paint();
+    cap.bg = Imaging.backgroundGrid(cap.warped);
+    cap.blur = Imaging.blurScore(cap.warped);
+    show('result');
+    await paint();
+    await renderResult();
+  } catch (e) {
+    showError(e, '補正');
+  } finally {
+    busy(false);
+  }
+}
+
+async function renderResult() {
+  const cap = state.cap;
+  const key = cap.mode + ':' + cap.strength;
+  if (cap.enhKey !== key) {
+    cap.enh = null;
+    cap.enh = Imaging.enhance(cap.warped, cap.bg, cap.mode, cap.strength);
+    cap.enhKey = key;
+  }
+  const canvas = Imaging.toCanvas(cap.enh, cap.rotation);
+  try {
+    cap.outBlob = await Imaging.canvasToBlob(canvas, JPEG_QUALITY);
+    cap.thumbBlob = await Imaging.makeThumb(canvas);
+    cap.outSize = { w: canvas.width, h: canvas.height };
+  } finally {
+    Imaging.freeCanvas(canvas);
+  }
+  if (cap.outUrl) URL.revokeObjectURL(cap.outUrl);
+  cap.outUrl = URL.createObjectURL(cap.outBlob);
+  await resultZoom.setSrc(cap.outUrl);
+  updateResultControls();
+}
+
+function updateResultControls() {
+  const cap = state.cap;
+  document.querySelectorAll('#modeSeg button').forEach(b => b.classList.toggle('on', b.dataset.mode === cap.mode));
+  $('#strength').value = cap.strength;
+  $('#strengthVal').textContent = cap.strength;
+  const th = Number(state.settings.blurThreshold) || 0;
+  $('#blurWarn').hidden = !(cap.blur !== null && cap.blur < th);
+  $('#btnRetake').hidden = cap.purpose === 'redo';
+  $('#sharpScore').textContent = cap.blur === null
+    ? '（鮮明度：判定できず）'
+    : `（鮮明度 ${cap.blur}／${cap.outSize.w}×${cap.outSize.h}px）`;
+  $('#btnResultNext').textContent = cap.purpose === 'redo' ? 'この仕上がりにする →' : '次へ（内容を入力）→';
+}
+
+async function rerender(msg) {
+  busy(msg || '仕上げています…');
+  await paint();
+  try { await renderResult(); } catch (e) { showError(e, '画像の加工'); } finally { busy(false); }
+}
+
+async function resultNext() {
+  const cap = state.cap;
+  if (!cap || !cap.outBlob) return;
+  const edit = { corners: cap.corners, mode: cap.mode, strength: cap.strength, rotation: cap.rotation };
+  if (cap.purpose === 'redo') {
+    const f = state.form;
+    f.imgBlob = cap.outBlob;
+    f.thumbBlob = cap.thumbBlob;
+    f.newEdit = edit;
+    f.newBlur = cap.blur;
+    discardCap();
+    openForm();
+    return;
+  }
+  if (!state.form || state.form.capId !== cap.id) {
+    state.form = {
+      mode: 'new',
+      capId: cap.id,
+      data: { date: todayStr(), amount: '', payee: '', category: state.settings.lastCategory || '', memo: '' },
+    };
+  }
+  Object.assign(state.form, { imgBlob: cap.outBlob, thumbBlob: cap.thumbBlob, origBlob: cap.origBlob, edit, blur: cap.blur });
+  openForm();
+}
+
+// ---------- 入力画面 ----------
+function fillCategorySelect(current) {
+  const sel = $('#fCategory');
+  sel.innerHTML = '';
+  const cats = [...state.settings.categories];
+  if (current && !cats.includes(current)) cats.push(current);
+  const blank = document.createElement('option');
+  blank.value = ''; blank.textContent = '（選んでください）';
+  sel.appendChild(blank);
+  for (const c of cats) {
+    const o = document.createElement('option');
+    o.value = c; o.textContent = c;
+    sel.appendChild(o);
+  }
+  sel.value = current || '';
+}
+
+async function fillPayeeList() {
+  try {
+    const all = await DB.allReceipts();
+    all.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    const seen = new Set();
+    const dl = $('#payeeList');
+    dl.innerHTML = '';
+    for (const r of all) {
+      if (!r.payee || seen.has(r.payee)) continue;
+      seen.add(r.payee);
+      const o = document.createElement('option');
+      o.value = r.payee;
+      dl.appendChild(o);
+      if (seen.size >= 50) break;
+    }
+  } catch (e) { console.error(e); }
+}
+
+function openForm() {
+  const f = state.form;
+  const d = f.data;
+  $('#fDate').value = d.date;
+  $('#fAmount').value = fmtAmountInput(d.amount);
+  $('#fPayee').value = d.payee;
+  fillCategorySelect(d.category);
+  $('#fMemo').value = d.memo;
+  if (state.formUrl) URL.revokeObjectURL(state.formUrl);
+  state.formUrl = URL.createObjectURL(f.imgBlob);
+  $('#formImg').src = state.formUrl;
+  const isEdit = f.mode === 'edit';
+  $('#editActions').hidden = !isEdit;
+  $('#newImageNote').hidden = !(isEdit && f.newEdit);
+  $('#btnSave').textContent = isEdit ? '変更を保存する' : '保存する';
+  show('form', isEdit ? '領収書の詳細' : '内容の入力');
+  fillPayeeList();
+}
+
+function readForm() {
+  const f = state.form;
+  if (!f) return;
+  f.data = {
+    date: $('#fDate').value,
+    amount: $('#fAmount').value,
+    payee: $('#fPayee').value.trim(),
+    category: $('#fCategory').value,
+    memo: $('#fMemo').value.trim(),
+  };
+}
+
+function isFormDirty() {
+  const f = state.form;
+  if (!f || f.mode !== 'edit') return false;
+  if (f.newEdit) return true;
+  const r = f.record, d = f.data;
+  return d.date !== r.date || parseAmount(d.amount) !== r.amount || d.payee !== (r.payee || '')
+    || d.category !== (r.category || '') || d.memo !== (r.memo || '');
+}
+
+function closeForm() {
+  state.form = null;
+  if (state.formUrl) { URL.revokeObjectURL(state.formUrl); state.formUrl = null; }
+  $('#formImg').removeAttribute('src');
+}
+
+async function saveForm() {
+  readForm();
+  const f = state.form, d = f.data;
+  if (!d.date) { alert('日付を入れてください'); return; }
+  const amount = parseAmount(d.amount);
+  if (amount === null && !confirm('金額が入っていません。このまま保存しますか？')) return;
+  const now = new Date().toISOString();
+  busy('保存しています…');
+  await paint();
+  try {
+    if (f.mode === 'new') {
+      const rec = {
+        id: newId(), date: d.date, amount: amount || 0, payee: d.payee, category: d.category, memo: d.memo,
+        createdAt: now, updatedAt: now, edit: f.edit, blur: f.blur,
+      };
+      await DB.saveReceipt(rec, { orig: f.origBlob, img: f.imgBlob, thumb: f.thumbBlob });
+      if (d.category) setSetting('lastCategory', d.category);
+      discardCap();
+      closeForm();
+      requestPersist();
+      busy(false);
+      await openTab('home');
+      toast(`保存しました（${jpDate(rec.date)} ${yen(rec.amount)}）`);
+    } else {
+      const rec = Object.assign({}, f.record, {
+        date: d.date, amount: amount || 0, payee: d.payee, category: d.category, memo: d.memo, updatedAt: now,
+      });
+      const blobs = {};
+      if (f.newEdit) {
+        rec.edit = f.newEdit;
+        rec.blur = f.newBlur;
+        blobs.img = f.imgBlob;
+        blobs.thumb = f.thumbBlob;
+      }
+      await DB.saveReceipt(rec, blobs);
+      closeForm();
+      state.listMonth = ymOf(rec.date);
+      busy(false);
+      await openTab('list');
+      toast('変更を保存しました');
+    }
+  } catch (e) {
+    showError(e, '保存');
+  } finally {
+    busy(false);
+  }
+}
+
+async function openRecord(id) {
+  busy('読み込んでいます…');
+  try {
+    const rec = await DB.getReceipt(id);
+    const img = await DB.getBlob(id, 'img');
+    if (!rec || !img) throw new Error('データが見つかりません');
+    state.form = {
+      mode: 'edit', record: rec, imgBlob: img,
+      data: { date: rec.date, amount: String(rec.amount ?? ''), payee: rec.payee || '', category: rec.category || '', memo: rec.memo || '' },
+    };
+    openForm();
+  } catch (e) {
+    showError(e, '読み込み');
+  } finally {
+    busy(false);
+  }
+}
+
+async function redoProcessing() {
+  const f = state.form;
+  if (!f || f.mode !== 'edit') return;
+  readForm();
+  busy('元の写真を読み込んでいます…');
+  await paint();
+  try {
+    const orig = await DB.getBlob(f.record.id, 'orig');
+    if (!orig) throw new Error('元の写真が見つかりません');
+    await startCapture({ origBlob: orig, purpose: 'redo', recordId: f.record.id, edit: f.newEdit || f.record.edit });
+  } catch (e) {
+    showError(e, '読み込み');
+  } finally {
+    busy(false);
+  }
+}
+
+async function deleteRecord() {
+  const f = state.form;
+  if (!f || f.mode !== 'edit') return;
+  const r = f.record;
+  if (!confirm(`この領収書を削除しますか？\n\n${jpDate(r.date)}　${yen(r.amount)}　${r.payee || ''}\n\n削除すると元に戻せません。`)) return;
+  try {
+    await DB.deleteReceipt(r.id);
+    closeForm();
+    await openTab('list');
+    toast('削除しました');
+  } catch (e) { showError(e, '削除'); }
+}
+
+// ---------- 画像を大きく見る ----------
+async function openViewer(blob) {
+  if (viewerUrl) URL.revokeObjectURL(viewerUrl);
+  viewerUrl = URL.createObjectURL(blob);
+  $('#viewer').hidden = false;
+  await paint();
+  await viewerZoom.setSrc(viewerUrl);
+}
+function closeViewer() {
+  $('#viewer').hidden = true;
+  viewerZoom.clear();
+  if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null; }
+}
+
+// ---------- ホーム ----------
+async function renderHome() {
+  const all = await DB.allReceipts();
+  const ym = ymOf(todayStr());
+  const items = all.filter(r => r.date && r.date.startsWith(ym));
+  const total = items.reduce((s, r) => s + (r.amount || 0), 0);
+  const [y, m] = ym.split('-');
+  $('#homeSummary').innerHTML = '';
+  const left = document.createElement('div');
+  left.innerHTML = `<div class="sub">${y}年${Number(m)}月（${items.length}件）</div><b>${yen(total)}</b>`;
+  const btn = document.createElement('button');
+  btn.className = 'btn';
+  btn.type = 'button';
+  btn.textContent = '一覧を見る ›';
+  btn.onclick = () => { state.listMonth = ym; openTab('list'); };
+  $('#homeSummary').append(left, btn);
+}
+
+// ---------- 一覧 ----------
+async function renderList() {
+  if (!state.listMonth) state.listMonth = ymOf(todayStr());
+  const ym = state.listMonth;
+  const [y, m] = ym.split('-');
+  $('#monthLabel').textContent = `${y}年${Number(m)}月`;
+  const all = await DB.allReceipts();
+  const items = all.filter(r => r.date && r.date.startsWith(ym))
+    .sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || '').localeCompare(a.createdAt || ''));
+  const total = items.reduce((s, r) => s + (r.amount || 0), 0);
+  $('#monthTotal').textContent = yen(total);
+  $('#monthCount').textContent = `${items.length}件`;
+  state.listUrls.forEach(u => URL.revokeObjectURL(u));
+  state.listUrls = [];
+  const ul = $('#recList');
+  ul.innerHTML = '';
+  $('#listEmpty').hidden = items.length > 0;
+  for (const r of items) {
+    const li = document.createElement('li');
+    const img = document.createElement('img');
+    img.alt = '';
+    const main = document.createElement('div');
+    main.className = 'rec-main';
+    const p = document.createElement('div');
+    p.className = 'rec-payee';
+    p.textContent = r.payee || '（支払先なし）';
+    const sub = document.createElement('div');
+    sub.className = 'rec-sub';
+    sub.textContent = `${jpDate(r.date)}　${r.category || '科目なし'}`;
+    main.append(p, sub);
+    const amt = document.createElement('div');
+    amt.className = 'rec-amt';
+    amt.textContent = yen(r.amount);
+    li.append(img, main, amt);
+    li.onclick = () => openRecord(r.id);
+    ul.appendChild(li);
+    DB.getBlob(r.id, 'thumb').then(b => {
+      if (!b) return;
+      const u = URL.createObjectURL(b);
+      state.listUrls.push(u);
+      img.src = u;
+    }).catch(() => {});
+  }
+}
+
+function shiftMonth(delta) {
+  const [y, m] = state.listMonth.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  state.listMonth = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`;
+  renderList().catch(e => showError(e, '表示'));
+}
+
+// ---------- 設定 ----------
+function renderSettings() {
+  const ul = $('#catList');
+  ul.innerHTML = '';
+  const cats = state.settings.categories;
+  cats.forEach((c, i) => {
+    const li = document.createElement('li');
+    li.dataset.i = i;
+    const name = document.createElement('span');
+    name.className = 'cat-name';
+    name.textContent = c;
+    const mk = (label, act, extra) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'mini' + (extra || '');
+      b.textContent = label;
+      b.dataset.act = act;
+      return b;
+    };
+    const up = mk('↑', 'up');
+    up.disabled = i === 0;
+    li.append(name, up, mk('名前変更', 'ren'), mk('削除', 'del', ' danger'));
+    ul.appendChild(li);
+  });
+  $('#blurThreshold').value = state.settings.blurThreshold;
+  $('#appVersion').textContent = APP_VERSION;
+  renderStorageInfo();
+}
+
+async function renderStorageInfo() {
+  const el = $('#storageInfo');
+  try {
+    const all = await DB.allReceipts();
+    let text = `保存している領収書：${all.length}件`;
+    if (navigator.storage && navigator.storage.estimate) {
+      const est = await navigator.storage.estimate();
+      text += `\n使っている容量：約${Math.round((est.usage || 0) / 1024 / 1024)}MB`;
+    }
+    if (navigator.storage && navigator.storage.persisted) {
+      const p = await navigator.storage.persisted();
+      text += p ? '\n保護：有効（iPhoneが勝手に消さない設定）' : '\n保護：未設定（ホーム画面から開いて使ってください）';
+    }
+    el.textContent = text;
+    el.style.whiteSpace = 'pre-line';
+  } catch (e) { el.textContent = '確認できませんでした'; }
+}
+
+async function onCategoryAction(e) {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const i = Number(b.closest('li').dataset.i);
+  const cats = [...state.settings.categories];
+  const act = b.dataset.act;
+  if (act === 'up' && i > 0) {
+    [cats[i - 1], cats[i]] = [cats[i], cats[i - 1]];
+    await setSetting('categories', cats);
+  } else if (act === 'ren') {
+    const nv = (prompt('新しい名前を入れてください', cats[i]) || '').trim();
+    if (!nv || nv === cats[i]) return;
+    if (cats.includes(nv)) { alert('同じ名前の科目がすでにあります'); return; }
+    const old = cats[i];
+    cats[i] = nv;
+    await setSetting('categories', cats);
+    const all = await DB.allReceipts();
+    const hits = all.filter(r => r.category === old);
+    for (const r of hits) await DB.saveReceipt(Object.assign({}, r, { category: nv }), {});
+    toast(hits.length ? `名前を変えました（保存済みの${hits.length}件も変更）` : '名前を変えました');
+  } else if (act === 'del') {
+    if (cats.length <= 1) { alert('科目は最低1つ必要です'); return; }
+    if (!confirm(`「${cats[i]}」を選択肢から削除しますか？\n（すでに保存した領収書の科目はそのまま残ります）`)) return;
+    cats.splice(i, 1);
+    await setSetting('categories', cats);
+  }
+  renderSettings();
+}
+
+async function addCategory() {
+  const inp = $('#newCat');
+  const v = inp.value.trim();
+  if (!v) return;
+  const cats = [...state.settings.categories];
+  if (cats.includes(v)) { alert('同じ名前の科目がすでにあります'); return; }
+  cats.push(v);
+  await setSetting('categories', cats);
+  inp.value = '';
+  renderSettings();
+  toast(`「${v}」を追加しました`);
+}
+
+async function requestPersist() {
+  try {
+    if (navigator.storage && navigator.storage.persist && !(await navigator.storage.persisted())) {
+      await navigator.storage.persist();
+    }
+  } catch (_) { /* 無視 */ }
+}
+
+// ---------- はじめに ----------
+function bindEvents() {
+  $('#backBtn').onclick = () => goBack();
+  document.querySelectorAll('#tabbar button').forEach(b => { b.onclick = () => openTab(b.dataset.tab); });
+
+  $('#camInput').addEventListener('change', e => onFilePicked(e.target));
+  $('#libInput').addEventListener('change', e => onFilePicked(e.target));
+
+  $('#btnAutoDetect').onclick = () => {
+    const c = Imaging.detectQuad(state.cap.preview);
+    if (c) { cornerEditor.setCorners(c); toast('四隅を検出しました'); }
+    else alert('四隅を見つけられませんでした。\n●を指で動かして合わせてください。\n\n（暗い色の机の上で撮ると見つけやすくなります）');
+  };
+  $('#btnFullFrame').onclick = () => cornerEditor.setCorners(Imaging.fullQuad());
+  $('#btnCornersOk').onclick = () => confirmCorners();
+
+  $('#modeSeg').addEventListener('click', e => {
+    const b = e.target.closest('button[data-mode]');
+    const cap = state.cap;
+    if (!b || !cap || cap.mode === b.dataset.mode) return;
+    cap.mode = b.dataset.mode;
+    setSetting('lastMode', cap.mode);
+    rerender();
+  });
+  $('#strength').addEventListener('input', e => { $('#strengthVal').textContent = e.target.value; });
+  $('#strength').addEventListener('change', e => {
+    const cap = state.cap;
+    if (!cap) return;
+    cap.strength = Number(e.target.value);
+    setSetting('lastStrength', cap.strength);
+    rerender();
+  });
+  $('#btnRotate').onclick = () => {
+    const cap = state.cap;
+    if (!cap) return;
+    cap.rotation = (cap.rotation + 1) % 4;
+    rerender('回転しています…');
+  };
+  $('#btnFixCorners').onclick = async () => {
+    show('corners');
+    await paint();
+    cornerEditor.resize();
+  };
+  $('#btnRetake').onclick = () => {
+    discardCap();
+    state.form = null;
+    show('home');
+    $('#camInput').click();
+  };
+  $('#btnResultNext').onclick = () => resultNext();
+
+  $('#fAmount').addEventListener('blur', e => { e.target.value = fmtAmountInput(e.target.value); });
+  $('#fAmount').addEventListener('focus', e => {
+    const n = parseAmount(e.target.value);
+    e.target.value = n === null ? '' : String(n);
+  });
+  $('#formImgBox').onclick = () => { if (state.form) openViewer(state.form.imgBlob); };
+  $('#btnSave').onclick = () => saveForm();
+  $('#btnRedo').onclick = () => redoProcessing();
+  $('#btnViewOrig').onclick = async () => {
+    const f = state.form;
+    if (!f || f.mode !== 'edit') return;
+    const b = await DB.getBlob(f.record.id, 'orig');
+    if (b) openViewer(b); else alert('元の写真が見つかりません');
+  };
+  $('#btnDelete').onclick = () => deleteRecord();
+
+  $('#prevMonth').onclick = () => shiftMonth(-1);
+  $('#nextMonth').onclick = () => shiftMonth(1);
+
+  $('#catList').addEventListener('click', e => onCategoryAction(e).catch(err => showError(err, '変更')));
+  $('#btnAddCat').onclick = () => addCategory().catch(err => showError(err, '追加'));
+  $('#newCat').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addCategory(); } });
+  $('#blurThreshold').addEventListener('change', e => {
+    const v = Math.max(0, Math.round(Number(e.target.value) || 0));
+    e.target.value = v;
+    setSetting('blurThreshold', v);
+    toast('基準値を変更しました');
+  });
+
+  $('#viewerClose').onclick = () => closeViewer();
+}
+
+async function init() {
+  cornerEditor = new CornerEditor($('#cornerStage'), $('#cornerCanvas'), $('#loupe'));
+  resultZoom = new PanZoom($('#resultViewer'));
+  viewerZoom = new PanZoom($('#viewerStage'));
+  bindEvents();
+  try {
+    await loadSettings();
+  } catch (e) {
+    alert('データの保存場所を開けませんでした。\nSafari の「プライベートブラウズ」では使えません。\n\n' + (e && e.message ? e.message : e));
+    state.settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+  }
+  state.listMonth = ymOf(todayStr());
+  $('#appVersion').textContent = APP_VERSION;
+  await openTab('home');
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW', e));
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => { init().catch(e => showError(e, '起動')); });

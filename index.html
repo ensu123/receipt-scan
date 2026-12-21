@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="領収書">
+<meta name="theme-color" content="#1565c0">
+<meta name="format-detection" content="telephone=no">
+<title>領収書スキャン</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+<script src="db.js" defer></script>
+<script src="imaging.js" defer></script>
+<script src="zoom.js" defer></script>
+<script src="corners.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+
+<header id="topbar">
+  <button id="backBtn" class="hdr-btn" type="button" hidden>‹ 戻る</button>
+  <h1 id="title">領収書スキャン</h1>
+</header>
+
+<main id="main">
+
+  <!-- 撮影（ホーム） -->
+  <section class="screen active" id="scr-home">
+    <label class="btn big primary" for="camInput">📷 カメラで撮影</label>
+    <label class="btn big" for="libInput">🖼️ 写真から選ぶ</label>
+
+    <div class="card tips">
+      <h2>くっきり撮るコツ</h2>
+      <ul>
+        <li><span>☀️</span><span><b>明るい場所</b>で撮る（暗いとブレやすく、文字がぼやけます）</span></li>
+        <li><span>🌑</span><span><b>暗い色の机</b>の上に置く（四隅を見つけやすくなります）</span></li>
+        <li><span>🙅</span><span><b>自分やスマホの影</b>が入らないようにする</span></li>
+        <li><span>⚡️</span><span>フラッシュは<b>オフ</b>（テカリで文字が消えます）</span></li>
+        <li><span>📐</span><span>なるべく<b>真上から</b>、領収書が画面いっぱいに入るように</span></li>
+        <li><span>✋</span><span>シャッターの瞬間は<b>スマホを止める</b>（両手で持つ・脇をしめる）</span></li>
+      </ul>
+    </div>
+
+    <div class="card summary" id="homeSummary"></div>
+  </section>
+
+  <!-- 四隅を合わせる -->
+  <section class="screen fill" id="scr-corners">
+    <p class="hint" id="cornerHint">●を指で動かして、領収書の四隅に合わせてください</p>
+    <div class="stage" id="cornerStage">
+      <canvas id="cornerCanvas"></canvas>
+      <canvas id="loupe" hidden></canvas>
+    </div>
+    <div class="btnrow">
+      <button class="btn" type="button" id="btnAutoDetect">🔍 自動で検出</button>
+      <button class="btn" type="button" id="btnFullFrame">⬜ 写真全体</button>
+    </div>
+    <button class="btn big primary" type="button" id="btnCornersOk">この範囲で補正する →</button>
+  </section>
+
+  <!-- 仕上がりの確認 -->
+  <section class="screen fill" id="scr-result">
+    <div class="warn" id="blurWarn" hidden>
+      <span>⚠️ ブレています。撮り直してください</span>
+      <button class="btn small" type="button" id="btnRetake">撮り直す</button>
+    </div>
+    <div class="stage viewer" id="resultViewer"></div>
+    <p class="hint">2本指で広げて拡大し、<b>金額・日付・支払先</b>が読めるか確認 <span id="sharpScore" class="score"></span></p>
+    <div class="seg" id="modeSeg">
+      <button type="button" data-mode="auto">おまかせ<br><small>グレー強調</small></button>
+      <button type="button" data-mode="bw">白黒<br><small>くっきり</small></button>
+      <button type="button" data-mode="color">カラー<br><small>のまま</small></button>
+    </div>
+    <div class="slider-row">
+      <span>うすく</span>
+      <input type="range" id="strength" min="0" max="100" step="5">
+      <span>こく</span>
+      <output id="strengthVal"></output>
+    </div>
+    <div class="btnrow">
+      <button class="btn" type="button" id="btnRotate">↻ 90°回転</button>
+      <button class="btn" type="button" id="btnFixCorners">◰ 四隅を直す</button>
+    </div>
+    <button class="btn big primary" type="button" id="btnResultNext">次へ（内容を入力）→</button>
+  </section>
+
+  <!-- 内容の入力・詳細 -->
+  <section class="screen" id="scr-form">
+    <div class="form-img" id="formImgBox">
+      <img id="formImg" alt="領収書の画像">
+      <span class="tap-hint">タップで拡大</span>
+    </div>
+    <div class="note" id="newImageNote" hidden>新しい仕上がりの画像です。「変更を保存する」を押すと確定します。</div>
+    <form id="recForm" class="card form" autocomplete="off" onsubmit="return false">
+      <label class="field">日付
+        <input type="date" id="fDate" required>
+      </label>
+      <label class="field">金額（円）
+        <span class="yen"><span>¥</span><input type="text" id="fAmount" inputmode="numeric" placeholder="0"></span>
+      </label>
+      <label class="field">支払先
+        <input type="text" id="fPayee" list="payeeList" placeholder="例：〇〇文具店" enterkeyhint="next">
+      </label>
+      <datalist id="payeeList"></datalist>
+      <label class="field">勘定科目
+        <select id="fCategory"></select>
+      </label>
+      <label class="field">メモ
+        <textarea id="fMemo" rows="2" placeholder="例：梱包用のテープ"></textarea>
+      </label>
+    </form>
+    <button class="btn big primary" type="button" id="btnSave">保存する</button>
+    <div id="editActions" class="stack">
+      <button class="btn" type="button" id="btnRedo">🎨 加工をやり直す</button>
+      <button class="btn" type="button" id="btnViewOrig">📷 元の写真を見る</button>
+      <button class="btn danger" type="button" id="btnDelete">🗑 この領収書を削除</button>
+    </div>
+  </section>
+
+  <!-- 一覧 -->
+  <section class="screen" id="scr-list">
+    <div class="month-nav">
+      <button class="btn" type="button" id="prevMonth" aria-label="前の月">‹</button>
+      <div id="monthLabel"></div>
+      <button class="btn" type="button" id="nextMonth" aria-label="次の月">›</button>
+    </div>
+    <div class="card total">
+      <div><span class="sub">この月の合計</span><br><b id="monthTotal">¥0</b></div>
+      <div class="sub" id="monthCount"></div>
+    </div>
+    <ul id="recList" class="rec-list"></ul>
+    <p id="listEmpty" class="empty" hidden>この月の領収書はありません</p>
+  </section>
+
+  <!-- 設定 -->
+  <section class="screen" id="scr-settings">
+    <div class="card">
+      <h2>勘定科目</h2>
+      <ul id="catList" class="cat-list"></ul>
+      <div class="add-row">
+        <input type="text" id="newCat" placeholder="新しい科目名">
+        <button class="btn" type="button" id="btnAddCat">追加</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>ブレの判定</h2>
+      <p class="sub">撮影後に出る「鮮明度スコア」がこの数値より低いと「ブレています」と表示します。警告が出すぎるときは下げ、ブレているのに出ないときは上げてください。</p>
+      <label class="field inline">基準値
+        <input type="number" id="blurThreshold" inputmode="numeric" min="0" max="1000">
+      </label>
+    </div>
+    <div class="card">
+      <h2>保存状況</h2>
+      <p id="storageInfo" class="sub"></p>
+    </div>
+    <div class="card">
+      <h2>このアプリについて</h2>
+      <p class="sub">バージョン <span id="appVersion"></span></p>
+      <p class="sub">データはこの iPhone の中だけに保存され、外部には送信されません。</p>
+    </div>
+  </section>
+</main>
+
+<nav id="tabbar">
+  <button type="button" data-tab="home"><i>📷</i><span>撮影</span></button>
+  <button type="button" data-tab="list"><i>📋</i><span>一覧</span></button>
+  <button type="button" data-tab="settings"><i>⚙️</i><span>設定</span></button>
+</nav>
+
+<!-- 画像を大きく見る -->
+<div id="viewer" class="overlay" hidden>
+  <div id="viewerStage"></div>
+  <button type="button" id="viewerClose">✕ 閉じる</button>
+  <p id="viewerHint">2本指で拡大・ダブルタップで拡大/戻す</p>
+</div>
+
+<!-- 処理中 -->
+<div id="busy" class="overlay" hidden>
+  <div class="spinner"></div>
+  <div id="busyText">処理中…</div>
+</div>
+
+<div id="toast"></div>
+
+<input type="file" id="camInput" class="vh" accept="image/*" capture="environment">
+<input type="file" id="libInput" class="vh" accept="image/*">
+</body>
+</html>
