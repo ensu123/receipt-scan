@@ -1,7 +1,7 @@
 'use strict';
 /* 画面の動き（撮影 → 四隅 → 仕上がり → 入力 → 保存、一覧、設定） */
 
-const APP_VERSION = '0.1.0';
+const APP_VERSION = '0.2.0';
 const JPEG_QUALITY = 0.92;
 const DEFAULT_SETTINGS = {
   categories: ['仕入高', '荷造運賃', '消耗品費', '旅費交通費', '通信費', '雑費'],
@@ -272,6 +272,242 @@ async function resultNext() {
   }
   Object.assign(state.form, { imgBlob: cap.outBlob, thumbBlob: cap.thumbBlob, origBlob: cap.origBlob, edit, blur: cap.blur });
   openForm();
+  // 画像が変わっていたら、金額と日付を自動で読み取る
+  if (state.form.ocrBlob !== state.form.imgBlob) runOcr(false);
+}
+
+// ---------- 金額・日付の自動読み取り ----------
+function setOcrStatus(text, cls) {
+  const el = $('#ocrStatus');
+  el.textContent = text || '';
+  el.className = 'ocr-status' + (cls ? ' ' + cls : '');
+  if (state.form) state.form.ocrStatus = { text, cls };
+}
+
+function markUser(field) {
+  const f = state.form;
+  if (!f) return;
+  f.auto = f.auto || {};
+  f.touched = f.touched || {};
+  f.auto[field] = false;
+  f.touched[field] = true;
+}
+
+function renderChips(sel, values, label, current, onPick) {
+  const box = $(sel);
+  box.innerHTML = '';
+  if (!values || values.length < 2) return; // 候補が複数あるときだけ並べる
+  const lab = document.createElement('span');
+  lab.className = 'chips-label';
+  lab.textContent = '候補：';
+  box.appendChild(lab);
+  for (const v of values) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'chip' + (v === current ? ' on' : '');
+    b.textContent = label(v);
+    b.onclick = () => onPick(v);
+    box.appendChild(b);
+  }
+}
+
+function renderOcrUi() {
+  const f = state.form;
+  if (!f) return;
+  const a = f.auto || {};
+  $('#fAmount').classList.toggle('auto', !!a.amount);
+  $('#amountAutoNote').hidden = !a.amount;
+  $('#fDate').classList.toggle('auto', !!a.date);
+  $('#dateAutoNote').hidden = !a.date;
+  const ocr = f.ocr || {};
+  renderChips('#amountChips', ocr.amounts, v => yen(v), parseAmount($('#fAmount').value), v => {
+    $('#fAmount').value = fmtAmountInput(String(v));
+    markUser('amount');
+    renderOcrUi();
+  });
+  renderChips('#dateChips', ocr.dates, v => v.replace(/-/g, '/'), $('#fDate').value, v => {
+    $('#fDate').value = v;
+    markUser('date');
+    renderOcrUi();
+  });
+}
+
+async function runOcr(manual) {
+  const f = state.form;
+  if (!f || !f.imgBlob) return;
+  const token = newId();
+  f.ocrToken = token;
+  f.ocrBlob = f.imgBlob;
+  const mine = () => state.form === f && f.ocrToken === token;
+  setOcrStatus('🔍 読み取り中…');
+  $('#btnOcr').disabled = true;
+  try {
+    const text = await OCR.recognize(f.imgBlob, m => {
+      if (!mine()) return;
+      if (m.status === 'recognizing text') setOcrStatus(`🔍 読み取り中… ${Math.round((m.progress || 0) * 100)}%`);
+      else setOcrStatus('🔍 読み取り中…（初回は準備に少し時間がかかります）');
+    });
+    if (!mine()) return;
+    const r = OCR.parse(text);
+    f.ocr = r;
+    f.auto = f.auto || {};
+    f.touched = f.touched || {};
+    // 自分で入力した欄は上書きしない（「読み取る」ボタンを押したときは上書きする）
+    if (r.amount != null && (manual || !f.touched.amount)) {
+      $('#fAmount').value = fmtAmountInput(String(r.amount));
+      f.auto.amount = true;
+    }
+    if (r.date && (manual || !f.touched.date)) {
+      $('#fDate').value = r.date;
+      f.auto.date = true;
+    }
+    readForm();
+    const got = [r.amount != null ? '金額' : '', r.date ? '日付' : ''].filter(Boolean).join('と');
+    if (got) setOcrStatus(`✅ ${got}を読み取りました（黄色の欄）`, 'ok');
+    else setOcrStatus('読み取れませんでした。手で入力してください', 'err');
+    renderOcrUi();
+  } catch (e) {
+    console.error(e);
+    if (mine()) setOcrStatus('⚠️ 読み取りできませんでした：' + (e && e.message ? e.message : e), 'err');
+  } finally {
+    if (mine()) $('#btnOcr').disabled = false;
+  }
+}
+
+// ---------- 選択・確認のパネル ----------
+function sheet({ title, text, buttons }) {
+  return new Promise(resolve => {
+    $('#sheetTitle').textContent = title;
+    $('#sheetText').textContent = text || '';
+    const box = $('#sheetButtons');
+    box.innerHTML = '';
+    const close = v => { $('#sheet').hidden = true; resolve(v); };
+    for (const b of buttons) {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'btn col' + (b.primary ? ' primary' : '');
+      const t = document.createElement('span');
+      t.textContent = b.label;
+      el.appendChild(t);
+      if (b.desc) {
+        const d = document.createElement('span');
+        d.className = 'desc';
+        d.textContent = b.desc;
+        el.appendChild(d);
+      }
+      // onClick はボタンを押した直後に実行する（iPhone の共有画面はこうしないと開かない）
+      el.onclick = () => { const r = b.onClick ? b.onClick() : b.value; close(r); };
+      box.appendChild(el);
+    }
+    $('#sheet').hidden = false;
+  });
+}
+
+// ---------- iPhone への保存（共有画面） ----------
+const HINT_PHOTO = '共有画面で「画像を保存」を押すと写真アプリに保存されます。\n「"ファイル"に保存」でファイルアプリ、ドライブのアイコンで Google ドライブにも送れます。';
+const HINT_FILE = '共有画面で「"ファイル"に保存」を押すとファイルアプリに保存されます。\nGoogle ドライブに送るときは、ドライブのアイコンを選んでください（ドライブのアプリが必要です）。';
+
+function afterShare(res) {
+  if (res === 'shared') toast('保存（共有）しました');
+  else if (res === 'downloaded') toast('ダウンロードしました');
+}
+
+async function offerShare(files, title, hint) {
+  try {
+    const res = await sheet({
+      title: '保存の準備ができました',
+      text: hint,
+      buttons: [
+        { label: '📤 共有画面を開く', primary: true, onClick: () => Exporter.shareNow(files, title) },
+        { label: 'やめる', value: 'cancel' },
+      ],
+    });
+    if (res === 'retry') return offerShare(files, title, hint);
+    afterShare(res);
+  } catch (e) { showError(e, '保存'); }
+}
+
+// 詳細画面の「この領収書を保存」：画像は手元にあるので、すぐに共有画面を開ける
+async function shareCurrent() {
+  const f = state.form;
+  if (!f || !f.imgBlob) return;
+  readForm();
+  const rec = Object.assign({}, f.record, { date: f.data.date, amount: parseAmount(f.data.amount) || 0, payee: f.data.payee });
+  const file = new File([f.imgBlob], Exporter.baseName(rec) + '.jpg', { type: 'image/jpeg' });
+  try {
+    const res = await Exporter.shareNow([file], '領収書');
+    if (res === 'retry') return offerShare([file], '領収書', HINT_PHOTO);
+    afterShare(res);
+  } catch (e) { showError(e, '保存'); }
+}
+
+// 一覧の 📤 ボタン
+async function shareRecord(id) {
+  try {
+    const rec = await DB.getReceipt(id);
+    const img = await DB.getBlob(id, 'img');
+    if (!rec || !img) throw new Error('画像が見つかりません');
+    const file = new File([img], Exporter.baseName(rec) + '.jpg', { type: 'image/jpeg' });
+    await offerShare([file], '領収書', HINT_PHOTO);
+  } catch (e) { showError(e, '保存'); }
+}
+
+// 「この月をまとめて保存」
+async function exportMonth() {
+  const ym = state.listMonth;
+  const [y, m] = ym.split('-');
+  const label = `${y}年${Number(m)}月`;
+  let recs;
+  try {
+    recs = (await DB.allReceipts()).filter(r => r.date && r.date.startsWith(ym))
+      .sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || '').localeCompare(b.createdAt || ''));
+  } catch (e) { showError(e, '読み込み'); return; }
+  if (!recs.length) { alert(`${label}の領収書はありません`); return; }
+  const choice = await sheet({
+    title: `${label}の${recs.length}件をまとめて保存`,
+    text: '保存のしかたを選んでください',
+    buttons: [
+      { label: '📄 1つのPDFにする', desc: '1ページに領収書1枚＋日付・金額・支払先', value: 'pdf', primary: true },
+      { label: '🖼️ 画像を写真アプリに保存', desc: `${recs.length}枚の画像をまとめて保存`, value: 'photos' },
+      { label: '🗜️ ZIP（画像すべて＋CSV）', desc: 'ファイルアプリや Google ドライブに保存', value: 'zip' },
+      { label: 'やめる', value: null },
+    ],
+  });
+  if (!choice) return;
+  busy('準備しています…');
+  await paint();
+  try {
+    const namer = Exporter.uniqueNamer();
+    const items = [];
+    for (let i = 0; i < recs.length; i++) {
+      busy(`画像を集めています…（${i + 1}/${recs.length}）`);
+      const img = await DB.getBlob(recs[i].id, 'img');
+      if (img) items.push({ rec: recs[i], img, name: namer(Exporter.baseName(recs[i]), '.jpg') });
+    }
+    let files, hint;
+    if (choice === 'pdf') {
+      const pdf = await Exporter.makePdf(items, jpDate, (i, n) => busy(`PDFを作っています…（${i}/${n}）`));
+      files = [new File([pdf], `領収書_${ym}.pdf`, { type: 'application/pdf' })];
+      hint = HINT_FILE;
+    } else if (choice === 'photos') {
+      files = items.map(it => new File([it.img], it.name, { type: 'image/jpeg' }));
+      hint = HINT_PHOTO;
+    } else {
+      busy('ZIPを作っています…');
+      await paint();
+      const entries = [];
+      for (const it of items) entries.push({ name: it.name, data: new Uint8Array(await it.img.arrayBuffer()) });
+      entries.push({ name: `領収書_${ym}.csv`, data: new Uint8Array(await Exporter.makeCsv(recs).arrayBuffer()) });
+      files = [new File([Exporter.makeZip(entries)], `領収書_${ym}.zip`, { type: 'application/zip' })];
+      hint = HINT_FILE;
+    }
+    busy(false);
+    await offerShare(files, `領収書 ${label}`, hint);
+  } catch (e) {
+    showError(e, '書き出し');
+  } finally {
+    busy(false);
+  }
 }
 
 // ---------- 入力画面 ----------
@@ -324,6 +560,10 @@ function openForm() {
   $('#editActions').hidden = !isEdit;
   $('#newImageNote').hidden = !(isEdit && f.newEdit);
   $('#btnSave').textContent = isEdit ? '変更を保存する' : '保存する';
+  if (f.ocrStatus) setOcrStatus(f.ocrStatus.text, f.ocrStatus.cls);
+  else setOcrStatus(isEdit ? '「読み取る」を押すと、画像から金額と日付を読み取ります' : '');
+  $('#btnOcr').disabled = false;
+  renderOcrUi();
   show('form', isEdit ? '領収書の詳細' : '内容の入力');
   fillPayeeList();
 }
@@ -516,7 +756,13 @@ async function renderList() {
     const amt = document.createElement('div');
     amt.className = 'rec-amt';
     amt.textContent = yen(r.amount);
-    li.append(img, main, amt);
+    const share = document.createElement('button');
+    share.type = 'button';
+    share.className = 'rec-share';
+    share.textContent = '📤';
+    share.setAttribute('aria-label', 'この領収書を保存');
+    share.onclick = e => { e.stopPropagation(); shareRecord(r.id); };
+    li.append(img, main, amt, share);
     li.onclick = () => openRecord(r.id);
     ul.appendChild(li);
     DB.getBlob(r.id, 'thumb').then(b => {
@@ -683,6 +929,12 @@ function bindEvents() {
   };
   $('#btnResultNext').onclick = () => resultNext();
 
+  $('#fAmount').addEventListener('input', () => { markUser('amount'); renderOcrUi(); });
+  $('#fDate').addEventListener('input', () => { markUser('date'); renderOcrUi(); });
+  $('#fDate').addEventListener('change', () => { markUser('date'); renderOcrUi(); });
+  $('#btnOcr').onclick = () => runOcr(true);
+  $('#btnShareOne').onclick = () => shareCurrent();
+  $('#btnMonthExport').onclick = () => exportMonth();
   $('#fAmount').addEventListener('blur', e => { e.target.value = fmtAmountInput(e.target.value); });
   $('#fAmount').addEventListener('focus', e => {
     const n = parseAmount(e.target.value);

@@ -18,6 +18,8 @@
 <script src="imaging.js" defer></script>
 <script src="zoom.js" defer></script>
 <script src="corners.js" defer></script>
+<script src="ocr.js" defer></script>
+<script src="export.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -96,13 +98,23 @@
       <span class="tap-hint">タップで拡大</span>
     </div>
     <div class="note" id="newImageNote" hidden>新しい仕上がりの画像です。「変更を保存する」を押すと確定します。</div>
+    <div class="ocr-bar">
+      <div class="ocr-status" id="ocrStatus"></div>
+      <button class="btn small" type="button" id="btnOcr">🔍 読み取る</button>
+    </div>
     <form id="recForm" class="card form" autocomplete="off" onsubmit="return false">
-      <label class="field">日付
+      <div class="field">
+        <label for="fDate">日付</label>
         <input type="date" id="fDate" required>
-      </label>
-      <label class="field">金額（円）
+        <div class="auto-note" id="dateAutoNote" hidden>自動入力です。違ったら直してください</div>
+        <div class="chips" id="dateChips"></div>
+      </div>
+      <div class="field">
+        <label for="fAmount">金額（円）</label>
         <span class="yen"><span>¥</span><input type="text" id="fAmount" inputmode="numeric" placeholder="0"></span>
-      </label>
+        <div class="auto-note" id="amountAutoNote" hidden>自動入力です。違ったら直してください</div>
+        <div class="chips" id="amountChips"></div>
+      </div>
       <label class="field">支払先
         <input type="text" id="fPayee" list="payeeList" placeholder="例：〇〇文具店" enterkeyhint="next">
       </label>
@@ -116,6 +128,7 @@
     </form>
     <button class="btn big primary" type="button" id="btnSave">保存する</button>
     <div id="editActions" class="stack">
+      <button class="btn" type="button" id="btnShareOne">📤 この領収書を保存（写真・ファイル・ドライブ）</button>
       <button class="btn" type="button" id="btnRedo">🎨 加工をやり直す</button>
       <button class="btn" type="button" id="btnViewOrig">📷 元の写真を見る</button>
       <button class="btn danger" type="button" id="btnDelete">🗑 この領収書を削除</button>
@@ -133,6 +146,7 @@
       <div><span class="sub">この月の合計</span><br><b id="monthTotal">¥0</b></div>
       <div class="sub" id="monthCount"></div>
     </div>
+    <button class="btn" type="button" id="btnMonthExport">📦 この月をまとめて保存</button>
     <ul id="recList" class="rec-list"></ul>
     <p id="listEmpty" class="empty" hidden>この月の領収書はありません</p>
   </section>
@@ -177,6 +191,15 @@
   <div id="viewerStage"></div>
   <button type="button" id="viewerClose">✕ 閉じる</button>
   <p id="viewerHint">2本指で拡大・ダブルタップで拡大/戻す</p>
+</div>
+
+<!-- 選択・確認のパネル -->
+<div id="sheet" class="overlay" hidden>
+  <div class="sheet-box">
+    <h3 id="sheetTitle"></h3>
+    <p id="sheetText"></p>
+    <div id="sheetButtons" class="stack"></div>
+  </div>
 </div>
 
 <!-- 処理中 -->

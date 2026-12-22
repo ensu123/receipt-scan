@@ -150,31 +150,31 @@ const Imaging = (() => {
     return th;
   }
 
-  // 一番大きく、中央に近い白いかたまりを探す
-  function bestComponent(mask, w, h) {
+  // 白いかたまり（連結成分）に番号をつける
+  function labelComponents(mask, w, h) {
     const N = w * h;
     const lab = new Int32Array(N);
     const stack = new Int32Array(N);
-    let cur = 0, best = null;
+    const comps = [];
+    let cur = 0;
     for (let i = 0; i < N; i++) {
       if (!mask[i] || lab[i]) continue;
       cur++;
-      let sp = 0, area = 0, sx = 0, sy = 0;
+      let sp = 0, area = 0, sx = 0, sy = 0, x0 = w, y0 = h, x1 = 0, y1 = 0;
       stack[sp++] = i; lab[i] = cur;
       while (sp) {
         const p = stack[--sp];
         const x = p % w, y = (p / w) | 0;
         area++; sx += x; sy += y;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
         if (x > 0 && mask[p - 1] && !lab[p - 1]) { lab[p - 1] = cur; stack[sp++] = p - 1; }
         if (x < w - 1 && mask[p + 1] && !lab[p + 1]) { lab[p + 1] = cur; stack[sp++] = p + 1; }
         if (y > 0 && mask[p - w] && !lab[p - w]) { lab[p - w] = cur; stack[sp++] = p - w; }
         if (y < h - 1 && mask[p + w] && !lab[p + w]) { lab[p + w] = cur; stack[sp++] = p + w; }
       }
-      const cx = sx / area / w - 0.5, cy = sy / area / h - 0.5;
-      const score = area * (1 - 0.8 * Math.hypot(cx, cy));
-      if (!best || score > best.score) best = { label: cur, area, score };
+      comps.push({ label: cur, area, cx: sx / area, cy: sy / area, x0, y0, x1, y1 });
     }
-    return best ? { lab, ...best } : null;
+    return { lab, comps, count: cur };
   }
 
   function cross(o, a, b) { return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x); }
@@ -271,10 +271,164 @@ const Imaging = (() => {
     return [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
   }
 
-  // ---------- 2. 四隅の検出（縮小画像で） ----------
-  function detectQuad(preview) {
-    const S = 480;
-    const sc = Math.min(1, S / Math.max(preview.width, preview.height));
+  // ---------- 2. 四隅の検出 ----------
+  // いくつかの方法で「紙の範囲」を探し、それぞれから四角形の候補を作って、
+  // 「縁の内側が明るく外側が暗いか」「形が自然か」で点数をつけて一番よいものを選ぶ。
+  const DET_SIZE = 640;
+
+  function lineIntersect(p1, p2, p3, p4) {
+    const d = (p1.x - p2.x) * (p3.y - p4.y) - (p1.y - p2.y) * (p3.x - p4.x);
+    if (Math.abs(d) < 1e-9) return null;
+    const a = p1.x * p2.y - p1.y * p2.x, b = p3.x * p4.y - p3.y * p4.x;
+    return { x: (a * (p3.x - p4.x) - (p1.x - p2.x) * b) / d, y: (a * (p3.y - p4.y) - (p1.y - p2.y) * b) / d };
+  }
+
+  // 外から囲む四角形：凸包の辺を1本ずつ消し、両隣の辺を延ばしてつなぐ（増える面積が一番小さい辺から）
+  // → 角がめくれたり影で欠けていても、辺の延長で角を復元できる
+  function enclosingQuad(hull) {
+    const P = hull.slice();
+    while (P.length > 4) {
+      const n = P.length;
+      let best = -1, bestA = Infinity, bestPt = null;
+      for (let i = 0; i < n; i++) {
+        const a = P[(i - 1 + n) % n], b = P[i], c = P[(i + 1) % n], d = P[(i + 2) % n];
+        const X = lineIntersect(a, b, c, d);
+        if (!X) continue;
+        if ((X.x - b.x) * (b.x - a.x) + (X.y - b.y) * (b.y - a.y) < -1e-6) continue;
+        if ((X.x - c.x) * (c.x - d.x) + (X.y - c.y) * (c.y - d.y) < -1e-6) continue;
+        const A = triArea(b, X, c);
+        if (A < bestA) { bestA = A; best = i; bestPt = X; }
+      }
+      if (best < 0) return null;
+      if (best === n - 1) { P.splice(n - 1, 1); P[0] = bestPt; }
+      else P.splice(best, 2, bestPt);
+    }
+    return P.length === 4 ? P : null;
+  }
+
+  // 囲む面積が一番小さい長方形（傾いていてもよい）
+  function minAreaRect(hull) {
+    let best = null;
+    const n = hull.length;
+    for (let i = 0; i < n; i++) {
+      const a = hull[i], b = hull[(i + 1) % n];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len < 1e-6) continue;
+      const ux = (b.x - a.x) / len, uy = (b.y - a.y) / len;
+      let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+      for (const p of hull) {
+        const u = p.x * ux + p.y * uy, v = -p.x * uy + p.y * ux;
+        if (u < minU) minU = u; if (u > maxU) maxU = u;
+        if (v < minV) minV = v; if (v > maxV) maxV = v;
+      }
+      const area = (maxU - minU) * (maxV - minV);
+      if (!best || area < best.area) best = { area, ux, uy, minU, maxU, minV, maxV };
+    }
+    if (!best) return null;
+    const { ux, uy } = best;
+    const pt = (u, v) => ({ x: u * ux - v * uy, y: u * uy + v * ux });
+    return [pt(best.minU, best.minV), pt(best.maxU, best.minV), pt(best.maxU, best.maxV), pt(best.minU, best.maxV)];
+  }
+
+  function hullOfLabels(lab, w, h, sel) {
+    const pts = [];
+    for (let y = 0; y < h; y++) {
+      let minX = -1, maxX = -1;
+      const o = y * w;
+      for (let x = 0; x < w; x++) {
+        if (sel[lab[o + x]]) { if (minX < 0) minX = x; maxX = x; }
+      }
+      if (minX >= 0) pts.push({ x: minX, y }, { x: minX, y: y + 1 }, { x: maxX + 1, y }, { x: maxX + 1, y: y + 1 });
+    }
+    return convexHull(pts);
+  }
+
+  // 形が自然か：凸である・角度が45〜135度・向かい合う辺の長さが極端に違わない・大きくはみ出さない
+  function plausible(q, w, h) {
+    if (polyArea(q) < w * h * 0.03) return false;
+    for (let i = 0; i < 4; i++) {
+      const a = q[(i + 3) % 4], b = q[i], c = q[(i + 1) % 4];
+      if (cross(a, b, c) <= 0) return false;
+      const v1x = a.x - b.x, v1y = a.y - b.y, v2x = c.x - b.x, v2y = c.y - b.y;
+      const cos = (v1x * v2x + v1y * v2y) / (Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y) + 1e-9);
+      const ang = Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI;
+      if (ang < 45 || ang > 135) return false;
+    }
+    const L = i => Math.hypot(q[(i + 1) % 4].x - q[i].x, q[(i + 1) % 4].y - q[i].y);
+    if (Math.min(L(0), L(2)) / Math.max(L(0), L(2)) < 0.4) return false;
+    if (Math.min(L(1), L(3)) / Math.max(L(1), L(3)) < 0.4) return false;
+    const m = 0.04 * Math.max(w, h);
+    for (const p of q) if (p.x < -m || p.y < -m || p.x > w + m || p.y > h + m) return false;
+    return true;
+  }
+
+  // 点数：4つの辺それぞれで「内側が明るく、外側が暗い」か
+  function scoreQuad(q, g, w, h) {
+    const d = Math.max(3, Math.round(Math.max(w, h) * 0.008));
+    const at = (x, y) => {
+      const xi = Math.round(x), yi = Math.round(y);
+      return (xi < 0 || yi < 0 || xi >= w || yi >= h) ? null : g[yi * w + xi];
+    };
+    const sides = [];
+    for (let i = 0; i < 4; i++) {
+      const a = q[i], b = q[(i + 1) % 4];
+      const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const nx = (b.y - a.y) / len, ny = -(b.x - a.x) / len; // 外向き
+      const vals = [];
+      const K = 24;
+      for (let k = 0; k < K; k++) {
+        const t = 0.08 + 0.84 * k / (K - 1);
+        const px = a.x + (b.x - a.x) * t, py = a.y + (b.y - a.y) * t;
+        const vin = at(px - nx * d, py - ny * d), vout = at(px + nx * d, py + ny * d);
+        if (vin === null || vout === null) continue;
+        vals.push(vin - vout);
+      }
+      if (vals.length < K * 0.3) { sides.push(0.55); continue; } // 写真の端に接していて確かめられない
+      vals.sort((x, y) => x - y);
+      const med = vals[vals.length >> 1];
+      const pos = vals.filter(v => v > 12).length / vals.length;
+      sides.push(0.5 * Math.min(1, Math.max(0, med / 45)) + 0.5 * pos);
+    }
+    const mean = sides.reduce((s, v) => s + v, 0) / 4;
+    const min = Math.min(...sides);
+    const areaFrac = Math.min(1, polyArea(q) / (w * h));
+    return 0.55 * mean + 0.3 * min + 0.15 * Math.sqrt(areaFrac);
+  }
+
+  function gradMag(g, w, h) {
+    const out = new Float32Array(w * h);
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        const gx = g[i - w + 1] + 2 * g[i + 1] + g[i + w + 1] - g[i - w - 1] - 2 * g[i - 1] - g[i + w - 1];
+        const gy = g[i + w - 1] + 2 * g[i + w] + g[i + w + 1] - g[i - w - 1] - 2 * g[i - w] - g[i - w + 1];
+        out[i] = Math.hypot(gx, gy) / 4;
+      }
+    }
+    return out;
+  }
+
+  // 輪郭（エッジ）で囲まれた内側：写真の縁からエッジを越えずに行けない部分
+  function enclosedByEdges(edge, w, h) {
+    const N = w * h, reach = new Uint8Array(N), stack = new Int32Array(N);
+    let sp = 0;
+    const push = i => { if (!edge[i] && !reach[i]) { reach[i] = 1; stack[sp++] = i; } };
+    for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+    for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+    while (sp) {
+      const p = stack[--sp], x = p % w, y = (p / w) | 0;
+      if (x > 0) push(p - 1);
+      if (x < w - 1) push(p + 1);
+      if (y > 0) push(p - w);
+      if (y < h - 1) push(p + w);
+    }
+    const m = new Uint8Array(N);
+    for (let i = 0; i < N; i++) m[i] = reach[i] ? 0 : 1;
+    return m;
+  }
+
+  function detectCandidates(preview) {
+    const sc = Math.min(1, DET_SIZE / Math.max(preview.width, preview.height));
     const w = Math.max(8, Math.round(preview.width * sc)), h = Math.max(8, Math.round(preview.height * sc));
     const c = makeCanvas(w, h);
     const cx = ctx2d(c);
@@ -282,42 +436,100 @@ const Imaging = (() => {
     cx.drawImage(preview, 0, 0, w, h);
     const d = cx.getImageData(0, 0, w, h).data;
     freeCanvas(c);
-
     const N = w * h;
-    // 紙 ＝ 明るくて色が薄い。明るさ − 色の濃さ で「紙らしさ」を出す
-    let g = new Float32Array(N);
+
+    // 明るさ と「紙らしさ」（明るくて色が薄いほど大きい）
+    let gray = new Float32Array(N), paper = new Float32Array(N);
     for (let i = 0, p = 0; i < N; i++, p += 4) {
       const r = d[p], gg = d[p + 1], b = d[p + 2];
-      const mx = Math.max(r, gg, b), mn = Math.min(r, gg, b);
-      g[i] = 0.299 * r + 0.587 * gg + 0.114 * b - 0.6 * (mx - mn);
+      const l = 0.299 * r + 0.587 * gg + 0.114 * b;
+      gray[i] = l;
+      paper[i] = l - 0.6 * (Math.max(r, gg, b) - Math.min(r, gg, b));
     }
-    g = boxBlurF(boxBlurF(g, w, h, 2), w, h, 2);
+    gray = boxBlurF(gray, w, h, 1);
+    paper = boxBlurF(boxBlurF(paper, w, h, 2), w, h, 2);
+
+    // --- 紙の範囲の候補（マスク）をいくつか作る ---
     const hist = new Uint32Array(256);
-    for (let i = 0; i < N; i++) hist[g[i] < 0 ? 0 : g[i] > 255 ? 255 : g[i] | 0]++;
-    const t = otsu(hist, N);
-    let mask = new Uint8Array(N);
-    for (let i = 0; i < N; i++) mask[i] = g[i] > t ? 1 : 0;
-    mask = morph(mask, w, h, 2, false); // 小さなゴミを消す
-    mask = morph(mask, w, h, 2, true);
+    for (let i = 0; i < N; i++) hist[paper[i] < 0 ? 0 : paper[i] > 255 ? 255 : paper[i] | 0]++;
+    const tA = otsu(hist, N);
+    let sLo = 0, nLo = 0, sHi = 0, nHi = 0;
+    for (let i = 0; i < N; i++) { if (paper[i] > tA) { sHi += paper[i]; nHi++; } else { sLo += paper[i]; nLo++; } }
+    const lo = nLo ? sLo / nLo : 0, hi = nHi ? sHi / nHi : 255;
+    const thr = (t) => { const m = new Uint8Array(N); for (let i = 0; i < N; i++) m[i] = paper[i] > t ? 1 : 0; return m; };
+    const masks = [
+      { name: '明るさ', m: thr(tA) },
+      { name: '明るさ(ゆるめ)', m: thr(tA - 0.4 * (tA - lo)) }, // 影で暗くなった紙も入れる
+      { name: '明るさ(きつめ)', m: thr(tA + 0.3 * (hi - tA)) }, // 明るい背景が混ざるとき用
+    ];
+    const gm = gradMag(gray, w, h);
+    const tg = Math.max(10, 0.35 * percentile(gm, 0.99));
+    let edge = new Uint8Array(N);
+    for (let i = 0; i < N; i++) edge[i] = gm[i] > tg ? 1 : 0;
+    edge = morph(edge, w, h, 1, true);
+    masks.push({ name: '輪郭', m: enclosedByEdges(edge, w, h) });
 
-    const comp = bestComponent(mask, w, h);
-    if (!comp || comp.area < N * 0.04 || comp.area > N * 0.97) return null;
-
-    const pts = [];
-    for (let y = 0; y < h; y++) {
-      let minX = -1, maxX = -1;
-      const o = y * w;
-      for (let x = 0; x < w; x++) {
-        if (comp.lab[o + x] === comp.label) { if (minX < 0) minX = x; maxX = x; }
+    const cands = [];
+    let fallback = null;
+    const rc = Math.max(2, Math.round(Math.max(w, h) * 0.012));
+    const pad = 0.04 * Math.max(w, h);
+    for (const mk of masks) {
+      let m = morph(morph(mk.m, w, h, 1, false), w, h, 1, true);   // 小さなゴミを消す
+      m = morph(morph(m, w, h, rc, true), w, h, rc, false);         // 継ぎ目・折り目・しわのすき間を埋める
+      const { lab, comps, count } = labelComponents(m, w, h);
+      const big = comps.filter(k => k.area >= N * 0.01);
+      if (!big.length) continue;
+      const rank = k => k.area * (1 - 0.8 * Math.hypot(k.cx / w - 0.5, k.cy / h - 0.5));
+      const main = big.reduce((a, b) => (rank(b) > rank(a) ? b : a));
+      if (main.area > N * 0.97) continue;
+      // 近くにある白いかたまり（上下に分かれた紙など）もまとめる
+      const merged = [main];
+      let bb = { x0: main.x0, y0: main.y0, x1: main.x1, y1: main.y1 };
+      for (let changed = true; changed;) {
+        changed = false;
+        for (const k of big) {
+          if (merged.includes(k)) continue;
+          if (k.x0 <= bb.x1 + pad && k.x1 >= bb.x0 - pad && k.y0 <= bb.y1 + pad && k.y1 >= bb.y0 - pad) {
+            merged.push(k);
+            bb = { x0: Math.min(bb.x0, k.x0), y0: Math.min(bb.y0, k.y0), x1: Math.max(bb.x1, k.x1), y1: Math.max(bb.y1, k.y1) };
+            changed = true;
+          }
+        }
       }
-      if (minX >= 0) {
-        pts.push({ x: minX, y }, { x: minX, y: y + 1 }, { x: maxX + 1, y }, { x: maxX + 1, y: y + 1 });
+      const groups = merged.length > 1 ? [[main], merged] : [[main]];
+      for (const grp of groups) {
+        const sel = new Uint8Array(count + 1);
+        grp.forEach(k => { sel[k.label] = 1; });
+        const hull = hullOfLabels(lab, w, h, sel);
+        if (hull.length < 3) continue;
+        const tag = mk.name + (grp.length > 1 ? '+結合' : '');
+        const rect = minAreaRect(hull);
+        if (!fallback && rect && mk.name === '明るさ') fallback = { name: '白い部分を囲む長方形', quad: orderQuad(rect) };
+        const qs = [
+          ['外から囲む', enclosingQuad(hull)],
+          ['内側', maxQuad(simplifyHull(hull, 48))],
+          ['長方形', rect],
+        ];
+        for (const [kind, q] of qs) {
+          if (!q) continue;
+          const oq = orderQuad(q);
+          const ok = plausible(oq, w, h);
+          // 「外から囲む」は欠けた角を復元できるので、同じくらいの点数なら少し優先する
+          const bonus = kind === '外から囲む' ? 0.02 : 0;
+          cands.push({ name: `${tag}/${kind}`, quad: oq, ok, score: ok ? scoreQuad(oq, gray, w, h) + bonus : 0 });
+        }
       }
     }
-    const hull = simplifyHull(convexHull(pts), 48);
-    const q = maxQuad(hull);
-    if (!q || Math.abs(polyArea(q)) < N * 0.04) return null;
-    return orderQuad(q).map(p => ({ x: clamp01(p.x / w), y: clamp01(p.y / h) }));
+    const good = cands.filter(k => k.ok).sort((a, b) => b.score - a.score);
+    let best = good.length && good[0].score >= 0.35 ? good[0] : null;
+    if (!best && fallback && polyArea(fallback.quad) > N * 0.03) best = Object.assign({ score: 0, ok: true }, fallback);
+    return { w, h, cands, best };
+  }
+
+  function detectQuad(preview) {
+    const r = detectCandidates(preview);
+    if (!r.best) return null;
+    return r.best.quad.map(p => ({ x: clamp01(p.x / r.w), y: clamp01(p.y / r.h) }));
   }
 
   // ---------- 3. 台形補正（フル解像度） ----------
@@ -606,7 +818,7 @@ const Imaging = (() => {
   }
 
   return {
-    decodePhoto, detectQuad, defaultQuad, fullQuad, normalizeQuad, warpFull,
+    decodePhoto, detectQuad, detectCandidates, defaultQuad, fullQuad, normalizeQuad, warpFull,
     backgroundGrid, enhance, blurScore, toCanvas, canvasToBlob, makeThumb, freeCanvas,
   };
 })();

@@ -246,7 +246,41 @@ input[type=range] { padding: 0; border: none; background: none; }
   font-size: 12px; padding: 3px 10px; border-radius: 20px;
 }
 
+/* 自動読み取り */
+.ocr-bar { display: flex; align-items: center; gap: 8px; }
+.ocr-status { flex: 1; font-size: 14px; color: var(--sub); line-height: 1.4; }
+.ocr-status.ok { color: #8a5a00; }
+.ocr-status.err { color: var(--danger); }
+input.auto { background: #fff8e1; border: 2px solid #ffb300; }
+.auto-note { font-size: 13px; font-weight: 600; color: #8a5a00; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips:empty { display: none; }
+.chips .chips-label { font-size: 12px; font-weight: 400; color: var(--sub); align-self: center; }
+.chip {
+  border: 1px solid #b0bfd0; background: #f3f7fc; color: var(--text);
+  border-radius: 20px; padding: 8px 14px; font-size: 16px; font-weight: 700; font-family: inherit; min-height: 40px;
+}
+.chip.on { background: var(--blue); border-color: var(--blue); color: #fff; }
+
+/* 選択・確認のパネル */
+#sheet { background: rgba(0,0,0,.5); display: flex; align-items: flex-end; z-index: 65; }
+.sheet-box {
+  width: 100%; background: #fff; border-radius: 18px 18px 0 0;
+  padding: 18px 16px calc(18px + var(--safe-b));
+  max-height: 85%; overflow-y: auto;
+}
+.sheet-box h3 { margin: 0 0 6px; font-size: 18px; }
+.sheet-box p { margin: 0 0 14px; font-size: 14px; color: var(--sub); white-space: pre-line; line-height: 1.5; }
+.sheet-box .btn { width: 100%; }
+.btn .desc { display: block; font-size: 12px; font-weight: 400; color: var(--sub); }
+.btn.primary .desc { color: #dbe7f7; }
+.btn.col { flex-direction: column; gap: 2px; }
+
 /* 一覧 */
+.rec-share {
+  flex: none; border: 1px solid var(--line); background: #fff; border-radius: 10px;
+  width: 44px; height: 44px; font-size: 18px;
+}
 .month-nav { display: flex; align-items: center; gap: 10px; }
 .month-nav .btn { width: 60px; font-size: 26px; flex: none; }
 #monthLabel { flex: 1; text-align: center; font-size: 21px; font-weight: 700; }
