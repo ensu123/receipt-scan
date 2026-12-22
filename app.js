@@ -1,10 +1,15 @@
 'use strict';
 /* 画面の動き（撮影 → 四隅 → 仕上がり → 入力 → 保存、一覧、設定） */
 
-const APP_VERSION = '0.3.0';
+const APP_VERSION = '0.4.0';
 const JPEG_QUALITY = 0.92;
+// 古い名前 → マネーフォワードの名前（前の版で保存した科目を読み替える）
+const CATEGORY_RENAME = { '消耗品費': '備品・消耗品費' };
 const DEFAULT_SETTINGS = {
-  categories: ['仕入高', '荷造運賃', '消耗品費', '旅費交通費', '通信費', '雑費'],
+  categories: ['仕入高', '荷造運賃', '備品・消耗品費', '旅費交通費', '通信費', '雑費'],
+  guideCache: null,   // 最後に読み込んだ勘定科目ガイド（電波がないとき用）
+  guideAdded: [],     // ガイドから科目の選択肢に足した名前（設定で消したら、もう足さない）
+  catMigrated: 0,     // 科目名の読み替えを済ませたか
   blurThreshold: 30,
   lastMode: 'auto',
   lastStrength: 50,
@@ -96,6 +101,7 @@ const SCREENS = {
   list:     { title: '領収書の一覧', tab: 'list' },
   settings: { title: '設定', tab: 'settings' },
   help:     { title: '使い方', back: true },
+  guide:    { title: '勘定科目ガイド', back: true },
 };
 function show(name, title) {
   const conf = SCREENS[name];
@@ -141,12 +147,222 @@ async function goBack() {
     case 'help':
       await openTab(state.helpFrom || 'home');
       break;
+    case 'guide':
+      closeGuide();
+      break;
   }
 }
 
 function openHelp() {
   if (state.screen !== 'help') state.helpFrom = state.screen;
   show('help');
+}
+
+// ---------- 勘定科目ガイド（中身は guide.json） ----------
+function normText(s) {
+  // 全角・半角、ひらがな・カタカナ、大文字・小文字の違いをなくしてから比べる
+  return String(s || '').normalize('NFKC').toLowerCase()
+    .replace(/[\u3041-\u3096]/g, c => String.fromCharCode(c.charCodeAt(0) + 0x60))
+    .replace(/[\s　・･\-ー－]/g, '');
+}
+function stripParen(s) { return String(s || '').replace(/[（(][^）)]*[）)]/g, '').trim(); }
+
+function setGuide(g) {
+  if (!g || !Array.isArray(g.categories)) return false;
+  // 自動提案に使う言葉（長い言葉ほど優先）
+  for (const c of g.categories) {
+    const words = new Set();
+    for (const k of c.keywords || []) if (normText(k).length >= 2) words.add(normText(k));
+    for (const e of c.examples || []) { const w = normText(stripParen(e)); if (w.length >= 2) words.add(w); }
+    c._words = [...words];
+    c._search = [c.name, c.desc, ...(c.examples || []), ...(c.keywords || [])].map(normText);
+  }
+  g._ignore = (g.ignore || []).map(normText).filter(Boolean);
+  state.guide = g;
+  return true;
+}
+
+async function loadGuide() {
+  try {
+    const res = await fetch('guide.json', { cache: 'no-cache' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const g = await res.json();
+    if (setGuide(g)) {
+      const plain = JSON.parse(JSON.stringify(g, (k, v) => (k.startsWith('_') ? undefined : v)));
+      setSetting('guideCache', plain);
+    }
+  } catch (e) {
+    console.warn('guide', e);
+    if (!state.guide && state.settings.guideCache) setGuide(state.settings.guideCache);
+  }
+  if (state.guide) await addGuideCategories();
+  if (state.screen === 'guide') renderGuide();
+}
+
+// ガイドにある科目を、入力画面の選択肢に足す（設定で消したものは足さない）
+async function addGuideCategories() {
+  const cats = [...state.settings.categories];
+  const added = [...(state.settings.guideAdded || [])];
+  let changed = false;
+  for (const c of state.guide.categories) {
+    if (cats.includes(c.name) || added.includes(c.name)) continue;
+    cats.push(c.name); added.push(c.name); changed = true;
+  }
+  if (!changed) return;
+  // ガイドの順番に並べ直す（自分で足した科目はうしろ）
+  const order = state.guide.categories.map(c => c.name);
+  const sorted = order.filter(n => cats.includes(n)).concat(cats.filter(n => !order.includes(n)));
+  cats.splice(0, cats.length, ...sorted);
+  await setSetting('categories', cats);
+  await setSetting('guideAdded', added);
+  if (state.screen === 'form') fillCategorySelect($('#fCategory').value);
+}
+
+function guideContact() { return (state.guide && state.guide.contact) || '社長'; }
+
+// 文字の中からガイドの言葉を探す → { name, word } または null
+function matchGuide(text) {
+  const g = state.guide;
+  if (!g || !text) return null;
+  const lines = String(text).split(/\n/).map(normText)
+    .filter(l => l && !g._ignore.some(w => l.includes(w)));
+  const t = lines.join('\n');
+  let best = null;
+  for (const c of g.categories) {
+    for (const w of c._words) {
+      if (t.includes(w) && (!best || w.length > best.len)) best = { name: c.name, word: w, len: w.length };
+    }
+  }
+  return best;
+}
+
+function suggestCategory() {
+  const f = state.form;
+  if (!f || !state.guide) return;
+  f.auto = f.auto || {};
+  f.touched = f.touched || {};
+  if (f.touched.category) return;                       // 自分で選んだら変えない
+  if (f.mode === 'edit' && !f.auto.category && $('#fCategory').value) return; // 保存済みの科目は変えない
+  // 支払先 → メモ → 読み取った文字 の順に探す
+  const hit = matchGuide($('#fPayee').value) || matchGuide($('#fMemo').value) || matchGuide(f.ocrText);
+  if (!hit) return;
+  if (![...$('#fCategory').options].some(o => o.value === hit.name)) fillCategorySelect(hit.name);
+  $('#fCategory').value = hit.name;
+  f.auto.category = hit.name;
+  f.autoWord = hit.word;
+  readForm();
+  renderCategoryNote();
+}
+
+function renderCategoryNote() {
+  const f = state.form;
+  const on = !!(f && f.auto && f.auto.category && $('#fCategory').value === f.auto.category);
+  $('#fCategory').classList.toggle('auto', on);
+  $('#categoryAutoNote').hidden = !on;
+  if (on) $('#categoryAutoNote').textContent = `ガイドから提案：${f.auto.category}（違ったら選び直してください）`;
+}
+
+function openGuide() {
+  if (state.screen !== 'guide') {
+    state.guideFrom = state.screen;
+    state.guideFromTitle = $('#title').textContent;
+    if (state.screen === 'form') readForm();
+  }
+  $('#guideSearch').value = '';
+  renderGuide();
+  show('guide');
+  if (!state.guide) loadGuide();
+}
+
+function closeGuide() {
+  const from = state.guideFrom || 'home';
+  if (from === 'form' && state.form) { show('form', state.guideFromTitle); renderCategoryNote(); }
+  else openTab(['home', 'list', 'settings'].includes(from) ? from : 'home');
+}
+
+function pickFromGuide(name) {
+  if (state.guideFrom !== 'form' || !state.form) return;
+  if (![...$('#fCategory').options].some(o => o.value === name)) fillCategorySelect(name);
+  $('#fCategory').value = name;
+  markUser('category');
+  readForm();
+  closeGuide();
+  toast(`勘定科目を「${name}」にしました`);
+}
+
+function renderGuide() {
+  const box = $('#guideList');
+  const g = state.guide;
+  const q = normText($('#guideSearch').value);
+  const contact = guideContact();
+  $('#guideContact').textContent = `どれにも当てはまらないとき・わからないときは、${contact}に確認してください。`;
+  box.innerHTML = '';
+  $('#guideAnswer').hidden = true;
+  if (!g) {
+    box.innerHTML = '<p class="sub">ガイドを読み込めませんでした。電波のよい所で開き直してください。</p>';
+    return;
+  }
+  const fromForm = state.guideFrom === 'form' && !!state.form;
+  const hits = g.categories.filter(c => !q || c._search.some(s => s.includes(q)) || c._words.some(w => q.includes(w)));
+  if (q) {
+    const ans = $('#guideAnswer');
+    ans.hidden = false;
+    if (hits.length) {
+      ans.className = 'guide-answer ok';
+      ans.textContent = `「${$('#guideSearch').value.trim()}」は → ${hits.map(c => c.name).join(' / ')}`;
+    } else {
+      ans.className = 'guide-answer none';
+      ans.textContent = `「${$('#guideSearch').value.trim()}」はガイドに見つかりませんでした。わからないときは${contact}に確認してください。`;
+    }
+  }
+  for (const c of hits) {
+    const card = document.createElement('div');
+    card.className = 'card guide-card';
+    const h = document.createElement('h2');
+    h.textContent = c.name;
+    card.appendChild(h);
+    if (c.desc) {
+      const p = document.createElement('p');
+      p.className = 'sub';
+      p.textContent = c.desc;
+      card.appendChild(p);
+    }
+    const ex = document.createElement('div');
+    ex.className = 'guide-ex';
+    for (const e of c.examples || []) {
+      const s = document.createElement('span');
+      s.textContent = e;
+      if (q && normText(e).includes(q)) s.className = 'hit';
+      ex.appendChild(s);
+    }
+    card.appendChild(ex);
+    if (fromForm) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn small primary';
+      b.textContent = 'この科目にする';
+      b.onclick = () => pickFromGuide(c.name);
+      card.appendChild(b);
+    }
+    box.appendChild(card);
+  }
+}
+
+// 前の版の科目名（消耗品費）をマネーフォワードの名前に読み替える（1回だけ）
+async function migrateCategories() {
+  if (state.settings.catMigrated >= 1) return;
+  const cats = [];
+  for (const c of state.settings.categories) {
+    const n = CATEGORY_RENAME[c] || c;
+    if (!cats.includes(n)) cats.push(n);
+  }
+  await setSetting('categories', cats);
+  if (CATEGORY_RENAME[state.settings.lastCategory]) await setSetting('lastCategory', CATEGORY_RENAME[state.settings.lastCategory]);
+  for (const r of await DB.allReceipts()) {
+    // 更新日時は変えない（スタッフの「まだ送っていない分」に入らないように）
+    if (CATEGORY_RENAME[r.category]) await DB.saveReceipt(Object.assign({}, r, { category: CATEGORY_RENAME[r.category] }), {});
+  }
+  await setSetting('catMigrated', 1);
 }
 
 // ---------- 使う人の名前 ----------
@@ -389,6 +605,7 @@ function renderOcrUi() {
   $('#amountAutoNote').hidden = !a.amount;
   $('#fDate').classList.toggle('auto', !!a.date);
   $('#dateAutoNote').hidden = !a.date;
+  renderCategoryNote();
   const ocr = f.ocr || {};
   renderChips('#amountChips', ocr.amounts, v => yen(v), parseAmount($('#fAmount').value), v => {
     $('#fAmount').value = fmtAmountInput(String(v));
@@ -420,6 +637,7 @@ async function runOcr(manual) {
     if (!mine()) return;
     const r = OCR.parse(text);
     f.ocr = r;
+    f.ocrText = text;
     f.auto = f.auto || {};
     f.touched = f.touched || {};
     // 自分で入力した欄は上書きしない（「読み取る」ボタンを押したときは上書きする）
@@ -432,8 +650,9 @@ async function runOcr(manual) {
       f.auto.date = true;
     }
     readForm();
-    const got = [r.amount != null ? '金額' : '', r.date ? '日付' : ''].filter(Boolean).join('と');
-    if (got) setOcrStatus(`✅ ${got}を読み取りました（黄色の欄）`, 'ok');
+    suggestCategory();
+    const got = [r.amount != null ? '金額' : '', r.date ? '日付' : '', f.auto.category ? '勘定科目' : ''].filter(Boolean).join('・');
+    if (got) setOcrStatus(`✅ ${got}を自動で入れました（黄色の欄）`, 'ok');
     else setOcrStatus('読み取れませんでした。手で入力してください', 'err');
     renderOcrUi();
   } catch (e) {
@@ -722,7 +941,7 @@ async function importShare(file) {
       const old = existing.get(r.id) || {};
       const rec = Object.assign({}, old, {
         id: r.id, date: r.date, amount: Number(r.amount) || 0, payee: String(r.payee || ''),
-        category: String(r.category || ''), memo: String(r.memo || ''),
+        category: CATEGORY_RENAME[r.category] || String(r.category || ''), memo: String(r.memo || ''),
         owner: String(r.owner || from), deviceId: String(r.deviceId || (mf.from && mf.from.deviceId) || 'unknown'),
         createdAt: r.createdAt || new Date().toISOString(), updatedAt: r.updatedAt || new Date().toISOString(),
         importedAt: new Date().toISOString(), hasOrig: false,
@@ -1284,6 +1503,14 @@ function bindEvents() {
   $('#fAmount').addEventListener('input', () => { markUser('amount'); renderOcrUi(); });
   $('#fDate').addEventListener('input', () => { markUser('date'); renderOcrUi(); });
   $('#fDate').addEventListener('change', () => { markUser('date'); renderOcrUi(); });
+  $('#fCategory').addEventListener('change', () => { markUser('category'); renderCategoryNote(); });
+  $('#fPayee').addEventListener('input', () => suggestCategory());
+  $('#fPayee').addEventListener('change', () => suggestCategory());
+  $('#fMemo').addEventListener('input', () => suggestCategory());
+  $('#btnGuideForm').onclick = () => openGuide();
+  $('#btnGuideHome').onclick = () => openGuide();
+  $('#btnGuideSettings').onclick = () => openGuide();
+  $('#guideSearch').addEventListener('input', () => renderGuide());
   $('#btnOcr').onclick = () => runOcr(true);
   $('#btnShareOne').onclick = () => shareCurrent();
   $('#btnMonthExport').onclick = () => exportMonth();
@@ -1350,7 +1577,9 @@ async function init() {
   }
   state.listMonth = ymOf(todayStr());
   $('#appVersion').textContent = APP_VERSION;
+  try { await migrateCategories(); } catch (e) { console.error(e); }
   await openTab('home');
+  loadGuide();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     // 新しい版が届いたら、作業中でなければ自動で読み込み直す（古い画面のまま使わないように）
     const hadController = !!navigator.serviceWorker.controller;

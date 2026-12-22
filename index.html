@@ -57,7 +57,16 @@
         <label class="btn col" for="importInput"><span>📥 スタッフから取り込む</span><span class="desc">受け取ったファイルを選んで読み込む</span></label>
       </div>
     </div>
+    <button class="btn" type="button" id="btnGuideHome">📘 勘定科目ガイド（どの科目か迷ったら）</button>
     <button class="btn" type="button" id="btnHelpHome">📖 使い方（スタッフの方もこちら）</button>
+  </section>
+
+  <!-- 勘定科目ガイド（中身は guide.json） -->
+  <section class="screen" id="scr-guide">
+    <input type="search" id="guideSearch" class="guide-search" placeholder="🔍 例：レターパック、駐車場、電池" autocomplete="off">
+    <div class="guide-answer" id="guideAnswer" hidden></div>
+    <div id="guideList"></div>
+    <p class="guide-contact" id="guideContact"></p>
   </section>
 
   <!-- 使い方 -->
@@ -80,7 +89,7 @@
         <li>青い枠が領収書の四隅に合っているか見ます。ずれていたら角の <b>●</b> を指で動かし、<b>「この範囲で補正する」</b> を押します。</li>
         <li>仕上がりを2本指で広げて、<b>金額・日付・お店の名前が読めるか</b> 確認します。<br>「ブレています」と出たら <b>「撮り直す」</b> を押します。</li>
         <li><b>「次へ」</b> を押すと、金額と日付が自動で入ります（黄色の欄）。<b>違っていたら直します。</b></li>
-        <li>支払先（お店の名前）と勘定科目を選んで、<b>「保存する」</b> を押します。</li>
+        <li>支払先（お店の名前）と勘定科目を選んで、<b>「保存する」</b> を押します。<br><span class="sub">勘定科目は、レシートの文字や支払先・メモから自動で選ばれることがあります（黄色）。迷ったら <b>「📘 ガイド」</b> で調べられます。</span></li>
       </ol>
       <p class="sub">紙の領収書は、保存したあとも捨てずに保管してください。</p>
     </div>
@@ -180,9 +189,14 @@
         <input type="text" id="fPayee" list="payeeList" placeholder="例：〇〇文具店" enterkeyhint="next">
       </label>
       <datalist id="payeeList"></datalist>
-      <label class="field">勘定科目
-        <select id="fCategory"></select>
-      </label>
+      <div class="field">
+        <label for="fCategory">勘定科目</label>
+        <div class="cat-row">
+          <select id="fCategory"></select>
+          <button class="btn small" type="button" id="btnGuideForm">📘 ガイド</button>
+        </div>
+        <div class="auto-note" id="categoryAutoNote" hidden></div>
+      </div>
       <label class="field">メモ
         <textarea id="fMemo" rows="2" placeholder="例：梱包用のテープ"></textarea>
       </label>
@@ -229,6 +243,7 @@
       </div>
     </div>
     <button class="btn" type="button" id="btnHelpSettings">📖 使い方</button>
+    <button class="btn" type="button" id="btnGuideSettings">📘 勘定科目ガイド</button>
     <div class="card">
       <h2>勘定科目</h2>
       <ul id="catList" class="cat-list"></ul>

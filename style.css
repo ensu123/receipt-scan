@@ -251,7 +251,22 @@ input[type=range] { padding: 0; border: none; background: none; }
 .ocr-status { flex: 1; font-size: 14px; color: var(--sub); line-height: 1.4; }
 .ocr-status.ok { color: #8a5a00; }
 .ocr-status.err { color: var(--danger); }
-input.auto { background: #fff8e1; border: 2px solid #ffb300; }
+input.auto, select.auto { background: #fff8e1; border: 2px solid #ffb300; }
+
+/* 勘定科目ガイド */
+.cat-row { display: flex; gap: 8px; align-items: stretch; }
+.cat-row select { flex: 1; min-width: 0; }
+.cat-row .btn.small { min-height: 50px; }
+.guide-search { width: 100%; font-size: 17px; min-height: 50px; margin-bottom: 10px; position: sticky; top: 0; z-index: 2; }
+.guide-answer { border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; font-weight: 700; font-size: 16px; }
+.guide-answer.ok { background: #e8f5e9; color: #1b5e20; }
+.guide-answer.none { background: #fff3e0; color: #8a3b00; }
+.guide-card h2 { margin-bottom: 2px; }
+.guide-ex { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.guide-ex span { background: #eef2f7; border-radius: 999px; padding: 4px 10px; font-size: 14px; }
+.guide-ex span.hit { background: #ffe082; font-weight: 700; }
+.guide-card .btn { width: 100%; margin-top: 4px; }
+.guide-contact { text-align: center; font-weight: 700; color: #8a3b00; background: #fff3e0; border-radius: 12px; padding: 12px; margin: 8px 0 16px; }
 .auto-note { font-size: 13px; font-weight: 600; color: #8a5a00; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chips:empty { display: none; }
