@@ -1,7 +1,7 @@
 'use strict';
 /* 画面の動き（撮影 → 四隅 → 仕上がり → 入力 → 保存、一覧、設定） */
 
-const APP_VERSION = '0.4.0';
+const APP_VERSION = '0.4.1';
 const JPEG_QUALITY = 0.92;
 // 古い名前 → マネーフォワードの名前（前の版で保存した科目を読み替える）
 const CATEGORY_RENAME = { '消耗品費': '備品・消耗品費' };
@@ -175,7 +175,8 @@ function setGuide(g) {
     for (const k of c.keywords || []) if (normText(k).length >= 2) words.add(normText(k));
     for (const e of c.examples || []) { const w = normText(stripParen(e)); if (w.length >= 2) words.add(w); }
     c._words = [...words];
-    c._search = [c.name, c.desc, ...(c.examples || []), ...(c.keywords || [])].map(normText);
+    c._stores = (c.stores || []).map(normText).filter(w => w.length >= 2);
+    c._search = [c.name, c.desc, ...(c.examples || []), ...(c.keywords || []), ...(c.stores || [])].map(normText);
   }
   g._ignore = (g.ignore || []).map(normText).filter(Boolean);
   state.guide = g;
@@ -221,7 +222,8 @@ async function addGuideCategories() {
 function guideContact() { return (state.guide && state.guide.contact) || '社長'; }
 
 // 文字の中からガイドの言葉を探す → { name, word } または null
-function matchGuide(text) {
+// field: '_words'（品目の言葉）か '_stores'（お店の名前）
+function matchGuide(text, field = '_words') {
   const g = state.guide;
   if (!g || !text) return null;
   const lines = String(text).split(/\n/).map(normText)
@@ -229,7 +231,7 @@ function matchGuide(text) {
   const t = lines.join('\n');
   let best = null;
   for (const c of g.categories) {
-    for (const w of c._words) {
+    for (const w of c[field] || []) {
       if (t.includes(w) && (!best || w.length > best.len)) best = { name: c.name, word: w, len: w.length };
     }
   }
@@ -243,8 +245,13 @@ function suggestCategory() {
   f.touched = f.touched || {};
   if (f.touched.category) return;                       // 自分で選んだら変えない
   if (f.mode === 'edit' && !f.auto.category && $('#fCategory').value) return; // 保存済みの科目は変えない
-  // 支払先 → メモ → 読み取った文字 の順に探す
-  const hit = matchGuide($('#fPayee').value) || matchGuide($('#fMemo').value) || matchGuide(f.ocrText);
+  // 品目の言葉を 支払先 → メモ → 読み取った文字 の順に探し、なければお店の名前で探す
+  const srcs = [$('#fPayee').value, $('#fMemo').value, f.ocrText];
+  let hit = null;
+  for (const field of ['_words', '_stores']) {
+    for (const s of srcs) { hit = matchGuide(s, field); if (hit) break; }
+    if (hit) break;
+  }
   if (!hit) return;
   if (![...$('#fCategory').options].some(o => o.value === hit.name)) fillCategorySelect(hit.name);
   $('#fCategory').value = hit.name;
@@ -303,7 +310,8 @@ function renderGuide() {
     return;
   }
   const fromForm = state.guideFrom === 'form' && !!state.form;
-  const hits = g.categories.filter(c => !q || c._search.some(s => s.includes(q)) || c._words.some(w => q.includes(w)));
+  const hits = g.categories.filter(c => !q || c._search.some(s => s.includes(q))
+    || c._words.some(w => q.includes(w)) || c._stores.some(w => q.includes(w)));
   if (q) {
     const ans = $('#guideAnswer');
     ans.hidden = false;
@@ -336,6 +344,12 @@ function renderGuide() {
       ex.appendChild(s);
     }
     card.appendChild(ex);
+    if (c.stores && c.stores.length) {
+      const st = document.createElement('p');
+      st.className = 'guide-stores';
+      st.textContent = 'お店の例：' + c.stores.join('、');
+      card.appendChild(st);
+    }
     if (fromForm) {
       const b = document.createElement('button');
       b.type = 'button';
