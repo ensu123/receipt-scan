@@ -1,7 +1,7 @@
 'use strict';
 /* 画面の動き（撮影 → 四隅 → 仕上がり → 入力 → 保存、一覧、設定） */
 
-const APP_VERSION = '0.2.0';
+const APP_VERSION = '0.2.1';
 const JPEG_QUALITY = 0.92;
 const DEFAULT_SETTINGS = {
   categories: ['仕入高', '荷造運賃', '消耗品費', '旅費交通費', '通信費', '雑費'],

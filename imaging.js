@@ -395,6 +395,63 @@ const Imaging = (() => {
     return 0.55 * mean + 0.3 * min + 0.15 * Math.sqrt(areaFrac);
   }
 
+  // 仕上げ：各辺に沿って「紙の縁（明るい→暗いに変わる位置）」を探し、直線を当てはめて角を決め直す
+  // （角が丸い・少しめくれている紙でも、辺の延長で角の位置が決まる）
+  function fitLine(pts) {
+    let mx = 0, my = 0;
+    for (const p of pts) { mx += p.x; my += p.y; }
+    mx /= pts.length; my /= pts.length;
+    let sxx = 0, sxy = 0, syy = 0;
+    for (const p of pts) { const dx = p.x - mx, dy = p.y - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+    const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    return { p: { x: mx, y: my }, d: { x: Math.cos(th), y: Math.sin(th) } };
+  }
+  function lineDist(L, p) { return Math.abs((p.x - L.p.x) * L.d.y - (p.y - L.p.y) * L.d.x); }
+
+  function refineQuad(q, g, w, h) {
+    const R = Math.max(4, Math.round(Math.max(w, h) * 0.03));
+    const at = (x, y) => {
+      const xi = Math.round(x), yi = Math.round(y);
+      return (xi < 0 || yi < 0 || xi >= w || yi >= h) ? null : g[yi * w + xi];
+    };
+    const lines = [];
+    for (let i = 0; i < 4; i++) {
+      const a = q[i], b = q[(i + 1) % 4];
+      const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const nx = (b.y - a.y) / len, ny = -(b.x - a.x) / len;
+      let pts = [];
+      const K = 40;
+      for (let k = 0; k < K; k++) {
+        const t = 0.1 + 0.8 * k / (K - 1);
+        const px = a.x + (b.x - a.x) * t, py = a.y + (b.y - a.y) * t;
+        let best = 15, bo = null;
+        for (let o = -R; o <= R; o++) {
+          const x = px + nx * o, y = py + ny * o;
+          const vin = at(x - nx * 2, y - ny * 2), vout = at(x + nx * 2, y + ny * 2);
+          if (vin === null || vout === null) continue;
+          if (vin - vout > best) { best = vin - vout; bo = o; }
+        }
+        if (bo !== null) pts.push({ x: px + nx * bo, y: py + ny * bo });
+      }
+      if (pts.length < 10) { lines.push({ p: a, d: { x: (b.x - a.x) / len, y: (b.y - a.y) / len } }); continue; }
+      let L = fitLine(pts);
+      // はずれた点（文字・影など）を除いてもう一度
+      const ds = pts.map(p => lineDist(L, p)).sort((x, y) => x - y);
+      const lim = Math.max(1.5, ds[Math.floor(ds.length * 0.7)]);
+      pts = pts.filter(p => lineDist(L, p) <= lim);
+      if (pts.length >= 8) L = fitLine(pts);
+      lines.push(L);
+    }
+    const out = [];
+    for (let i = 0; i < 4; i++) {
+      const L1 = lines[(i + 3) % 4], L2 = lines[i];
+      const X = lineIntersect(L1.p, { x: L1.p.x + L1.d.x, y: L1.p.y + L1.d.y }, L2.p, { x: L2.p.x + L2.d.x, y: L2.p.y + L2.d.y });
+      if (!X) return null;
+      out.push(X);
+    }
+    return out;
+  }
+
   function gradMag(g, w, h) {
     const out = new Float32Array(w * h);
     for (let y = 1; y < h - 1; y++) {
@@ -517,6 +574,15 @@ const Imaging = (() => {
           // 「外から囲む」は欠けた角を復元できるので、同じくらいの点数なら少し優先する
           const bonus = kind === '外から囲む' ? 0.02 : 0;
           cands.push({ name: `${tag}/${kind}`, quad: oq, ok, score: ok ? scoreQuad(oq, gray, w, h) + bonus : 0 });
+          if (ok) {
+            const rq = refineQuad(oq, gray, w, h);
+            if (rq) {
+              const orq = orderQuad(rq);
+              if (plausible(orq, w, h)) {
+                cands.push({ name: `${tag}/${kind}+縁合わせ`, quad: orq, ok: true, score: scoreQuad(orq, gray, w, h) + bonus + 0.01 });
+              }
+            }
+          }
         }
       }
     }
