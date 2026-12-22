@@ -5,10 +5,10 @@
 const Exporter = (() => {
   const enc = new TextEncoder();
 
-  // 例：2026-10-05_2100円_ヤマト運輸
+  // 例：2026-10-05_2100円_ヤマト運輸 / 請求書は 2026-10-31_請求書_50000円_〇〇修理
   function baseName(r) {
     const payee = (r.payee || '').replace(/[\\/:*?"<>|\s　]+/g, '').slice(0, 30);
-    return `${r.date}_${r.amount || 0}円${payee ? '_' + payee : ''}`;
+    return `${r.date}_${r.kind === 'invoice' ? '請求書_' : ''}${r.amount || 0}円${payee ? '_' + payee : ''}`;
   }
 
   // 同じ名前が重なったら _2, _3 をつける
@@ -269,38 +269,65 @@ const Exporter = (() => {
     return (Date.UTC(+m[1], +m[2] - 1, +m[3]) - Date.UTC(1899, 11, 30)) / 86400000;
   }
 
-  function makeXlsx(rows, sheetName) {
+  // 領収書シートの列（前の版と同じ並び）
+  const RECEIPT_COLUMNS = [
+    { head: '日付', key: 'date', type: 'date', width: 12 },
+    { head: '金額', key: 'amount', type: 'money', width: 12, total: true },
+    { head: '支払先', key: 'payee', width: 26 },
+    { head: '勘定科目', key: 'category', width: 14 },
+    { head: '登録者', key: 'owner', width: 12 },
+    { head: 'メモ', key: 'memo', width: 30 },
+    { head: '画像ファイル名', key: 'image', width: 44 },
+  ];
+
+  // sheets: [{ name, columns: [{ head, key, type: 'date'|'money'|undefined, width, total }], rows }]
+  // 前の版の呼び方 makeXlsx(rows, sheetName) もそのまま使える
+  function makeXlsx(sheetsOrRows, sheetName) {
+    const sheets = Array.isArray(sheetsOrRows) && sheetsOrRows.length && sheetsOrRows[0].columns
+      ? sheetsOrRows
+      : [{ name: sheetName || '領収書', columns: RECEIPT_COLUMNS, rows: sheetsOrRows || [] }];
     const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
     const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
     const str = (ref, v, s) => `<c r="${ref}" t="inlineStr"${s ? ` s="${s}"` : ''}><is><t xml:space="preserve">${xmlEsc(v)}</t></is></c>`;
     const num = (ref, v, s) => `<c r="${ref}"${s ? ` s="${s}"` : ''}><v>${v}</v></c>`;
-    const head = ['日付', '金額', '支払先', '勘定科目', '登録者', 'メモ', '画像ファイル名'];
-    let data = `<row r="1">${head.map((h, i) => str(String.fromCharCode(65 + i) + '1', h, 1)).join('')}</row>`;
-    let total = 0;
-    rows.forEach((r, i) => {
-      const n = i + 2;
-      const d = excelDate(r.date);
-      total += Number(r.amount) || 0;
-      data += `<row r="${n}">` +
-        (d === null ? str('A' + n, r.date || '') : num('A' + n, d, 2)) +
-        num('B' + n, Number(r.amount) || 0, 3) +
-        str('C' + n, r.payee) + str('D' + n, r.category) + str('E' + n, r.owner) +
-        str('F' + n, r.memo) + str('G' + n, r.image) + '</row>';
+    const col = i => String.fromCharCode(65 + i);
+
+    function sheetXml({ columns, rows }) {
+      let data = `<row r="1">${columns.map((c, i) => str(col(i) + '1', c.head, 1)).join('')}</row>`;
+      const totals = columns.map(() => 0);
+      rows.forEach((r, ri) => {
+        const n = ri + 2;
+        data += `<row r="${n}">` + columns.map((c, i) => {
+          const ref = col(i) + n, v = r[c.key];
+          if (c.type === 'date') {
+            const d = excelDate(v);
+            return d === null ? str(ref, v || '') : num(ref, d, 2);
+          }
+          if (c.type === 'money') { totals[i] += Number(v) || 0; return num(ref, Number(v) || 0, 3); }
+          return str(ref, v);
+        }).join('') + '</row>';
+      });
+      const tr = rows.length + 2;
+      data += `<row r="${tr}">${str('A' + tr, '合計', 1)}` + columns.map((c, i) => (c.total && i > 0
+        ? `<c r="${col(i)}${tr}" s="4"><f>SUM(${col(i)}2:${col(i)}${Math.max(2, tr - 1)})</f><v>${totals[i]}</v></c>` : '')).join('') + '</row>';
+      return X + `<worksheet xmlns="${NS}">` +
+        '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+        `<cols>${columns.map((c, i) => `<col min="${i + 1}" max="${i + 1}" width="${c.width || 14}" customWidth="1"/>`).join('')}</cols>` +
+        `<sheetData>${data}</sheetData></worksheet>`;
+    }
+
+    const usedNames = new Set();
+    const sheetNames = sheets.map((s, i) => {
+      let nm = String(s.name || `シート${i + 1}`).replace(/[\[\]:*?\/\\]/g, '').slice(0, 31) || `シート${i + 1}`;
+      while (usedNames.has(nm)) nm = (nm.slice(0, 28) + '_' + (i + 1));
+      usedNames.add(nm);
+      return nm;
     });
-    const tr = rows.length + 2;
-    data += `<row r="${tr}">${str('A' + tr, '合計', 1)}` +
-      `<c r="B${tr}" s="4"><f>SUM(B2:B${Math.max(2, tr - 1)})</f><v>${total}</v></c></row>`;
-    const widths = [12, 12, 26, 14, 12, 30, 44];
-    const sheet = X + `<worksheet xmlns="${NS}">` +
-      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
-      `<cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>` +
-      `<sheetData>${data}</sheetData></worksheet>`;
-    const safeName = String(sheetName || '領収書').replace(/[\[\]:*?\/\\]/g, '').slice(0, 31) || '領収書';
-    const workbook = X + `<workbook xmlns="${NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-      `<sheets><sheet name="${xmlEsc(safeName)}" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+    const workbook = X + `<workbook xmlns="${NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>` +
+      sheetNames.map((nm, i) => `<sheet name="${xmlEsc(nm)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('') + '</sheets></workbook>';
     const wbRels = X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
-      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+      sheets.map((s, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('') +
+      `<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
       '</Relationships>';
     const rootRels = X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
       '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
@@ -309,7 +336,7 @@ const Exporter = (() => {
       '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
       '<Default Extension="xml" ContentType="application/xml"/>' +
       '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
-      '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+      sheets.map((s, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('') +
       '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
       '</Types>';
     // 書式：0=標準 1=太字 2=日付 3=金額(3桁区切り) 4=太字の金額
@@ -333,10 +360,10 @@ const Exporter = (() => {
       { name: 'xl/workbook.xml', data: enc.encode(workbook) },
       { name: 'xl/_rels/workbook.xml.rels', data: enc.encode(wbRels) },
       { name: 'xl/styles.xml', data: enc.encode(styles) },
-      { name: 'xl/worksheets/sheet1.xml', data: enc.encode(sheet) },
+      ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: enc.encode(sheetXml(s)) })),
     ]);
     return new Blob([zip], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   }
 
-  return { baseName, uniqueNamer, makeCsv, makeZip, readZip, makeXlsx, makePdf, shareNow, canShareFiles };
+  return { baseName, uniqueNamer, makeCsv, makeZip, readZip, makeXlsx, RECEIPT_COLUMNS, makePdf, shareNow, canShareFiles };
 })();

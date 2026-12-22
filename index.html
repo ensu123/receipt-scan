@@ -49,6 +49,7 @@
     </div>
 
     <div class="card summary" id="homeSummary"></div>
+    <div class="card summary invoice-summary" id="homeInvoice" hidden></div>
 
     <div class="card">
       <h2>スタッフとの共有</h2>
@@ -118,6 +119,17 @@
         <li>「全員分」「自分だけ」「登録者を選ぶ」から選びます。</li>
         <li>「Excelだけ」か「Excel＋画像（ZIP）」を選び、<b>「"ファイル"に保存」</b> やメールで送ります。</li>
       </ol>
+      <p class="sub">請求書は、現金の領収書とは別のシートに入ります。</p>
+    </div>
+    <div class="card help">
+      <h2>⑥ 修理代の請求書（あとで振込）を保存する</h2>
+      <ol>
+        <li>請求書が届いたら、領収書と同じように <b>「📷 カメラで撮影」</b> で撮ります。</li>
+        <li>入力画面のいちばん上で <b>「📄 請求書（あとで振込）」</b> を選びます。</li>
+        <li>請求日・金額・取引先を確かめます。勘定科目は <b>「業務委託料」</b>、支払予定日は <b>請求日の翌月15日</b> が自動で入ります（違うときだけ直します）。</li>
+        <li><b>「保存する」</b> を押します。いつもどおり <b>「📤 共有用に書き出す」</b> で送れば、請求書もいっしょに届きます。</li>
+      </ol>
+      <p class="sub">社長は「📋一覧」の <b>「📄 請求書」</b> で、支払日ごとの合計を見て振込し、<b>「✓ 振り込んだので支払済みにする」</b> を押します。</p>
     </div>
   </section>
 
@@ -172,9 +184,13 @@
       <div class="ocr-status" id="ocrStatus"></div>
       <button class="btn small" type="button" id="btnOcr">🔍 読み取る</button>
     </div>
+    <div class="seg kind-seg" id="kindSeg">
+      <button type="button" data-kind="receipt">🧾 領収書<br><small>現金で払った</small></button>
+      <button type="button" data-kind="invoice">📄 請求書<br><small>あとで振込</small></button>
+    </div>
     <form id="recForm" class="card form" autocomplete="off" onsubmit="return false">
       <div class="field">
-        <label for="fDate">日付</label>
+        <label for="fDate" id="fDateLabel">日付</label>
         <input type="date" id="fDate" required>
         <div class="auto-note" id="dateAutoNote" hidden>自動入力です。違ったら直してください</div>
         <div class="chips" id="dateChips"></div>
@@ -185,7 +201,16 @@
         <div class="auto-note" id="amountAutoNote" hidden>自動入力です。違ったら直してください</div>
         <div class="chips" id="amountChips"></div>
       </div>
-      <label class="field">支払先
+      <div class="field invoice-only" id="dueField" hidden>
+        <label for="fDue">支払予定日</label>
+        <input type="date" id="fDue">
+        <div class="auto-note" id="dueAutoNote" hidden>請求日の翌月15日を入れています。違うときは直してください</div>
+      </div>
+      <div class="field invoice-only" id="paidField" hidden>
+        <label class="check"><input type="checkbox" id="fPaid"> 支払済み</label>
+        <input type="date" id="fPaidDate" hidden>
+      </div>
+      <label class="field"><span id="fPayeeLabel">支払先</span>
         <input type="text" id="fPayee" list="payeeList" placeholder="例：〇〇文具店" enterkeyhint="next">
       </label>
       <datalist id="payeeList"></datalist>
@@ -212,13 +237,17 @@
 
   <!-- 一覧 -->
   <section class="screen" id="scr-list">
+    <div class="seg kind-seg" id="listKindSeg">
+      <button type="button" data-kind="receipt">🧾 領収書<br><small>現金で払った</small></button>
+      <button type="button" data-kind="invoice">📄 請求書<br><small id="invoiceTabNote">あとで振込</small></button>
+    </div>
     <div class="month-nav">
       <button class="btn" type="button" id="prevMonth" aria-label="前の月">‹</button>
       <div id="monthLabel"></div>
       <button class="btn" type="button" id="nextMonth" aria-label="次の月">›</button>
     </div>
     <div class="card total">
-      <div><span class="sub">この月の合計</span><br><b id="monthTotal">¥0</b></div>
+      <div><span class="sub" id="monthTotalLabel">この月の合計</span><br><b id="monthTotal">¥0</b></div>
       <div class="sub" id="monthCount"></div>
     </div>
     <label class="field inline owner-filter">登録者
@@ -229,6 +258,7 @@
       <button class="btn" type="button" id="btnMonthExport">📦 まとめて保存</button>
     </div>
     <ul id="recList" class="rec-list"></ul>
+    <div id="invoiceGroups"></div>
     <p id="listEmpty" class="empty" hidden>この月の領収書はありません</p>
   </section>
 

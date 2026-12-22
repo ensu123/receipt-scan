@@ -1,7 +1,7 @@
 'use strict';
 /* 画面の動き（撮影 → 四隅 → 仕上がり → 入力 → 保存、一覧、設定） */
 
-const APP_VERSION = '0.4.1';
+const APP_VERSION = '0.5.0';
 const JPEG_QUALITY = 0.92;
 // 古い名前 → マネーフォワードの名前（前の版で保存した科目を読み替える）
 const CATEGORY_RENAME = { '消耗品費': '備品・消耗品費' };
@@ -14,10 +14,12 @@ const DEFAULT_SETTINGS = {
   lastMode: 'auto',
   lastStrength: 50,
   lastCategory: '',
+  lastKind: 'receipt', // 最後に選んだ種類（領収書／請求書）
   userName: '',     // 使う人の名前（登録者）
   deviceId: '',     // この iPhone の番号（自分の領収書かスタッフの領収書かを見分ける）
 };
 const SHARE_FORMAT = 'receipt-scan-share';
+const INVOICE_CATEGORY = '業務委託料'; // 請求書（委託修理）の最初の勘定科目
 
 const $ = sel => document.querySelector(sel);
 const state = {
@@ -38,6 +40,17 @@ function todayStr() {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 function ymOf(date) { return date.slice(0, 7); }
+// 請求書の支払予定日：請求日の翌月15日（末締め・翌月15日払い）
+function nextMonth15(date) {
+  const m = /^(\d{4})-(\d{2})-\d{2}$/.exec(date || '');
+  if (!m) return '';
+  const d = new Date(+m[1], +m[2], 15);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-15`;
+}
+function isInvoice(r) { return !!r && r.kind === 'invoice'; }
+function kindOf(r) { return isInvoice(r) ? 'invoice' : 'receipt'; }
+function kindWord(k) { return k === 'invoice' ? '請求書' : '領収書'; }
+function shortDate(date) { const [, m, d] = (date || '').split('-'); return m ? `${Number(m)}/${Number(d)}` : ''; }
 function yen(n) { return '¥' + Number(n || 0).toLocaleString('ja-JP'); }
 function parseAmount(s) {
   s = String(s || '')
@@ -244,6 +257,7 @@ function suggestCategory() {
   f.auto = f.auto || {};
   f.touched = f.touched || {};
   if (f.touched.category) return;                       // 自分で選んだら変えない
+  if (f.data && f.data.kind === 'invoice') return;      // 請求書は「業務委託料」から始める
   if (f.mode === 'edit' && !f.auto.category && $('#fCategory').value) return; // 保存済みの科目は変えない
   // 品目の言葉を 支払先 → メモ → 読み取った文字 の順に探し、なければお店の名前で探す
   const srcs = [$('#fPayee').value, $('#fMemo').value, f.ocrText];
@@ -564,10 +578,17 @@ async function resultNext() {
     return;
   }
   if (!state.form || state.form.capId !== cap.id) {
+    const kind = state.settings.lastKind === 'invoice' ? 'invoice' : 'receipt';
+    const date = todayStr();
     state.form = {
       mode: 'new',
       capId: cap.id,
-      data: { date: todayStr(), amount: '', payee: '', category: state.settings.lastCategory || '', memo: '' },
+      data: {
+        kind, date, amount: '', payee: '', memo: '',
+        category: kind === 'invoice' ? INVOICE_CATEGORY : (state.settings.lastCategory || ''),
+        dueDate: kind === 'invoice' ? nextMonth15(date) : '', paidAt: '',
+      },
+      auto: kind === 'invoice' ? { due: true } : {},
     };
   }
   Object.assign(state.form, { imgBlob: cap.outBlob, thumbBlob: cap.thumbBlob, origBlob: cap.origBlob, edit, blur: cap.blur });
@@ -614,6 +635,7 @@ function renderChips(sel, values, label, current, onPick) {
 function renderOcrUi() {
   const f = state.form;
   if (!f) return;
+  updateDue();
   const a = f.auto || {};
   $('#fAmount').classList.toggle('auto', !!a.amount);
   $('#amountAutoNote').hidden = !a.amount;
@@ -736,7 +758,7 @@ async function shareCurrent() {
   const f = state.form;
   if (!f || !f.imgBlob) return;
   readForm();
-  const rec = Object.assign({}, f.record, { date: f.data.date, amount: parseAmount(f.data.amount) || 0, payee: f.data.payee });
+  const rec = Object.assign({}, f.record, { kind: f.data.kind, date: f.data.date, amount: parseAmount(f.data.amount) || 0, payee: f.data.payee });
   const file = new File([f.imgBlob], Exporter.baseName(rec) + '.jpg', { type: 'image/jpeg' });
   try {
     const res = await Exporter.shareNow([file], '領収書');
@@ -761,17 +783,19 @@ async function exportMonth() {
   const ym = state.listMonth;
   const [y, m] = ym.split('-');
   const label = `${y}年${Number(m)}月`;
+  const kind = state.listKind === 'invoice' ? 'invoice' : 'receipt';
+  const word = kindWord(kind);
   let recs;
   try {
-    recs = (await DB.allReceipts()).filter(r => r.date && r.date.startsWith(ym) && ownerMatch(r))
+    recs = (await DB.allReceipts()).filter(r => kindOf(r) === kind && r.date && r.date.startsWith(ym) && ownerMatch(r))
       .sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || '').localeCompare(b.createdAt || ''));
   } catch (e) { showError(e, '読み込み'); return; }
-  if (!recs.length) { alert(`${label}の領収書はありません`); return; }
+  if (!recs.length) { alert(`${label}の${word}はありません`); return; }
   const choice = await sheet({
-    title: `${label}の${recs.length}件をまとめて保存`,
+    title: `${label}の${word} ${recs.length}件をまとめて保存`,
     text: '保存のしかたを選んでください',
     buttons: [
-      { label: '📄 1つのPDFにする', desc: '1ページに領収書1枚＋日付・金額・支払先', value: 'pdf', primary: true },
+      { label: '📄 1つのPDFにする', desc: `1ページに${word}1枚＋日付・金額・${kind === 'invoice' ? '取引先' : '支払先'}`, value: 'pdf', primary: true },
       { label: '🖼️ 画像を写真アプリに保存', desc: `${recs.length}枚の画像をまとめて保存`, value: 'photos' },
       { label: '🗜️ ZIP（画像すべて＋CSV）', desc: 'ファイルアプリや Google ドライブに保存', value: 'zip' },
       { label: 'やめる', value: null },
@@ -791,7 +815,7 @@ async function exportMonth() {
     let files, hint;
     if (choice === 'pdf') {
       const pdf = await Exporter.makePdf(items, jpDate, (i, n) => busy(`PDFを作っています…（${i}/${n}）`));
-      files = [new File([pdf], `領収書_${ym}.pdf`, { type: 'application/pdf' })];
+      files = [new File([pdf], `${word}_${ym}.pdf`, { type: 'application/pdf' })];
       hint = HINT_FILE;
     } else if (choice === 'photos') {
       files = items.map(it => new File([it.img], it.name, { type: 'image/jpeg' }));
@@ -801,12 +825,12 @@ async function exportMonth() {
       await paint();
       const entries = [];
       for (const it of items) entries.push({ name: it.name, data: new Uint8Array(await it.img.arrayBuffer()) });
-      entries.push({ name: `領収書_${ym}.csv`, data: new Uint8Array(await Exporter.makeCsv(recs).arrayBuffer()) });
-      files = [new File([Exporter.makeZip(entries)], `領収書_${ym}.zip`, { type: 'application/zip' })];
+      entries.push({ name: `${word}_${ym}.csv`, data: new Uint8Array(await Exporter.makeCsv(recs).arrayBuffer()) });
+      files = [new File([Exporter.makeZip(entries)], `${word}_${ym}.zip`, { type: 'application/zip' })];
       hint = HINT_FILE;
     }
     busy(false);
-    await offerShare(files, `領収書 ${label}`, hint);
+    await offerShare(files, `${word} ${label}`, hint);
   } catch (e) {
     showError(e, '書き出し');
   } finally {
@@ -835,7 +859,7 @@ async function exportForShare() {
   const sum = list => yen(list.reduce((s, r) => s + (r.amount || 0), 0));
   const choice = await sheet({
     title: '共有用に書き出す',
-    text: 'どの領収書を送りますか？',
+    text: 'どれを送りますか？（領収書と請求書の両方が入ります）',
     buttons: [
       { label: '🆕 まだ送っていない分', desc: `前回の書き出し以降に登録・修正したもの：${notSent.length}件（${sum(notSent)}）`, value: 'new', primary: true },
       { label: `📅 ${monthLabel}の分`, desc: `${inMonth.length}件（${sum(inMonth)}）`, value: 'month' },
@@ -862,6 +886,7 @@ async function exportForShare() {
       entries.push({ name: path, data: new Uint8Array(await img.arrayBuffer()) });
       list.push({
         id: r.id, date: r.date, amount: r.amount || 0, payee: r.payee || '', category: r.category || '', memo: r.memo || '',
+        kind: kindOf(r), dueDate: isInvoice(r) ? (r.dueDate || '') : '',
         owner: state.settings.userName, deviceId: state.settings.deviceId,
         createdAt: r.createdAt, updatedAt: r.updatedAt, image: path,
       });
@@ -930,19 +955,21 @@ async function importShare(file) {
   const nSkip = plan.filter(p => p.kind === 'skip').length;
   const total = valid.reduce((s, r) => s + (Number(r.amount) || 0), 0);
   if (!nNew && !nUpd) {
-    alert(`${from}さんの領収書 ${valid.length}件は、すべて取り込み済みです。`);
+    alert(`${from}さんの領収書・請求書 ${valid.length}件は、すべて取り込み済みです。`);
     return;
   }
+  const nInv = valid.filter(r => r.kind === 'invoice').length;
   const ok = await sheet({
-    title: `${from}さんの領収書 ${valid.length}件（合計 ${yen(total)}）を取り込みますか？`,
-    text: `新しく追加：${nNew}件\n内容を更新：${nUpd}件` + (nSkip ? `\n取り込み済み（そのまま）：${nSkip}件` : ''),
+    title: `${from}さんの${nInv ? '領収書・請求書' : '領収書'} ${valid.length}件（合計 ${yen(total)}）を取り込みますか？`,
+    text: (nInv ? `うち請求書：${nInv}件\n` : '') +
+      `新しく追加：${nNew}件\n内容を更新：${nUpd}件` + (nSkip ? `\n取り込み済み（そのまま）：${nSkip}件` : ''),
     buttons: [
       { label: '📥 取り込む', value: true, primary: true },
       { label: 'やめる', value: false },
     ],
   });
   if (!ok) return;
-  let done = 0, firstDate = null;
+  let done = 0, firstDate = null, firstKind = 'receipt';
   try {
     const todo = plan.filter(p => p.kind !== 'skip');
     for (let i = 0; i < todo.length; i++) {
@@ -956,13 +983,17 @@ async function importShare(file) {
       const rec = Object.assign({}, old, {
         id: r.id, date: r.date, amount: Number(r.amount) || 0, payee: String(r.payee || ''),
         category: CATEGORY_RENAME[r.category] || String(r.category || ''), memo: String(r.memo || ''),
+        // 種類と支払予定日（支払済みかどうかは受け取った側＝払う人が管理するので上書きしない）
+        kind: r.kind === 'invoice' ? 'invoice' : 'receipt',
+        dueDate: r.kind === 'invoice' && /^\d{4}-\d{2}-\d{2}$/.test(r.dueDate || '') ? r.dueDate : (r.kind === 'invoice' ? nextMonth15(r.date) : ''),
+        paidAt: r.kind === 'invoice' ? (old.paidAt || '') : '',
         owner: String(r.owner || from), deviceId: String(r.deviceId || (mf.from && mf.from.deviceId) || 'unknown'),
         createdAt: r.createdAt || new Date().toISOString(), updatedAt: r.updatedAt || new Date().toISOString(),
         importedAt: new Date().toISOString(), hasOrig: false,
       });
       await DB.saveReceipt(rec, { img, thumb });
       done++;
-      if (!firstDate || rec.date > firstDate) firstDate = rec.date;
+      if (!firstDate || rec.date > firstDate) { firstDate = rec.date; firstKind = kindOf(rec); }
     }
   } catch (e) {
     showError(e, '取り込み');
@@ -972,9 +1003,10 @@ async function importShare(file) {
   if (done) {
     requestPersist();
     state.listMonth = ymOf(firstDate);
+    state.listKind = firstKind;
     state.listOwner = 'all';
     await openTab('list');
-    toast(`${from}さんの領収書を${done}件取り込みました`);
+    toast(`${from}さんの${kindWord(firstKind)}などを${done}件取り込みました`);
   }
 }
 
@@ -988,11 +1020,12 @@ async function exportExcel() {
     monthRecs = (await DB.allReceipts()).filter(r => r.date && r.date.startsWith(ym))
       .sort((a, b) => a.date.localeCompare(b.date) || ownerOf(a).localeCompare(ownerOf(b)) || (a.createdAt || '').localeCompare(b.createdAt || ''));
   } catch (e) { showError(e, '読み込み'); return; }
-  if (!monthRecs.length) { alert(`${label}の領収書はありません`); return; }
+  if (!monthRecs.length) { alert(`${label}の領収書・請求書はありません`); return; }
   const mineN = monthRecs.filter(isMine).length;
+  const nInv = monthRecs.filter(isInvoice).length;
   const who = await sheet({
     title: `${label}を Excel で書き出す`,
-    text: '誰の領収書を出しますか？',
+    text: '誰の分を出しますか？' + (nInv ? `\n（請求書 ${nInv}件は、現金の領収書とは別のシートに分けます）` : ''),
     buttons: [
       { label: '👥 全員分', desc: `${monthRecs.length}件`, value: 'all', primary: true },
       { label: '🙋 自分だけ', desc: `${mineN}件`, value: 'me' },
@@ -1032,12 +1065,37 @@ async function exportExcel() {
   try {
     const namer = Exporter.uniqueNamer();
     const rows = recs.map(r => ({
+      kind: kindOf(r),
       date: r.date, amount: r.amount || 0, payee: r.payee || '', category: r.category || '',
       owner: ownerOf(r), memo: r.memo || '', image: namer(Exporter.baseName(r), '.jpg'), id: r.id,
+      dueDate: r.dueDate || '', paidAt: r.paidAt || '', status: isInvoice(r) ? (r.paidAt ? '支払済み' : '未払い') : '',
     }));
     const safeWho = whoLabel.replace(/[\\/:*?"<>|\s　]+/g, '');
     const base = `領収書_${ym}_${safeWho}`;
-    const xlsx = Exporter.makeXlsx(rows, `${label}`);
+    // 現金の領収書と、振込の請求書はシートを分ける
+    const rRows = rows.filter(r => r.kind === 'receipt');
+    const iRows = rows.filter(r => r.kind === 'invoice');
+    const sheets = [];
+    if (rRows.length || !iRows.length) sheets.push({ name: `領収書（現金）${label}`, columns: Exporter.RECEIPT_COLUMNS, rows: rRows });
+    if (iRows.length) {
+      sheets.push({
+        name: `請求書（振込）${label}`,
+        rows: iRows,
+        columns: [
+          { head: '請求日', key: 'date', type: 'date', width: 12 },
+          { head: '金額', key: 'amount', type: 'money', width: 12, total: true },
+          { head: '取引先', key: 'payee', width: 24 },
+          { head: '勘定科目', key: 'category', width: 14 },
+          { head: '支払予定日', key: 'dueDate', type: 'date', width: 12 },
+          { head: '支払日', key: 'paidAt', type: 'date', width: 12 },
+          { head: '状態', key: 'status', width: 10 },
+          { head: '登録者', key: 'owner', width: 12 },
+          { head: 'メモ', key: 'memo', width: 26 },
+          { head: '画像ファイル名', key: 'image', width: 48 },
+        ],
+      });
+    }
+    const xlsx = Exporter.makeXlsx(sheets);
     let file;
     if (fmt === 'xlsx') {
       file = new File([xlsx], base + '.xlsx', { type: xlsx.type });
@@ -1094,10 +1152,73 @@ async function fillPayeeList() {
   } catch (e) { console.error(e); }
 }
 
+// ---------- 領収書／請求書の切り替え ----------
+function updateDue() {
+  const f = state.form;
+  if (!f || f.data.kind !== 'invoice') return;
+  f.auto = f.auto || {};
+  f.touched = f.touched || {};
+  if (!f.touched.due && (f.mode === 'new' || f.auto.due || !$('#fDue').value)) {
+    const v = nextMonth15($('#fDate').value);
+    if (v) { $('#fDue').value = v; f.auto.due = true; }
+  }
+  $('#dueAutoNote').hidden = !f.auto.due;
+  $('#fDue').classList.toggle('auto', !!f.auto.due);
+}
+
+function setKind(kind) {
+  const f = state.form;
+  if (!f) return;
+  readForm();
+  if (f.data.kind === kind) return;
+  f.data.kind = kind;
+  f.auto = f.auto || {};
+  f.touched = f.touched || {};
+  if (!f.touched.category) {
+    let cat = '';
+    if (kind === 'invoice') cat = INVOICE_CATEGORY;
+    else if (f.data.category === INVOICE_CATEGORY || f.mode === 'new') cat = state.settings.lastCategory || '';
+    else cat = f.data.category;
+    if (![...$('#fCategory').options].some(o => o.value === cat)) fillCategorySelect(cat);
+    $('#fCategory').value = cat;
+    f.auto.category = false;
+  }
+  renderKindUi();
+  if (kind === 'receipt') suggestCategory();
+  readForm();
+}
+
+function renderKindUi() {
+  const f = state.form;
+  if (!f) return;
+  const inv = f.data.kind === 'invoice';
+  document.querySelectorAll('#kindSeg button').forEach(b => b.classList.toggle('on', b.dataset.kind === f.data.kind));
+  $('#fDateLabel').textContent = inv ? '請求日' : '日付';
+  $('#fPayeeLabel').textContent = inv ? '取引先' : '支払先';
+  $('#fPayee').placeholder = inv ? '例：〇〇修理' : '例：〇〇文具店';
+  $('#dueField').hidden = !inv;
+  $('#paidField').hidden = !(inv && f.mode === 'edit');
+  $('#fPaidDate').hidden = !$('#fPaid').checked;
+  $('#formImg').alt = inv ? '請求書の画像' : '領収書の画像';
+  const isEdit = f.mode === 'edit';
+  $('#btnShareOne').textContent = `📤 この${kindWord(f.data.kind)}を保存（写真・ファイル・ドライブ）`;
+  $('#btnDelete').textContent = `🗑 この${kindWord(f.data.kind)}を削除`;
+  if (state.screen === 'form' || !isEdit) {
+    const t = isEdit ? `${kindWord(f.data.kind)}の詳細` : '内容の入力';
+    $('#title').textContent = f.record && !isMine(f.record) ? `${t}（${ownerOf(f.record)}さん）` : t;
+  }
+  updateDue();
+  renderCategoryNote();
+}
+
 function openForm() {
   const f = state.form;
   const d = f.data;
+  if (!d.kind) d.kind = 'receipt';
   $('#fDate').value = d.date;
+  $('#fDue').value = d.dueDate || '';
+  $('#fPaid').checked = !!d.paidAt;
+  $('#fPaidDate').value = d.paidAt || todayStr();
   $('#fAmount').value = fmtAmountInput(d.amount);
   $('#fPayee').value = d.payee;
   fillCategorySelect(d.category);
@@ -1112,21 +1233,33 @@ function openForm() {
   if (f.ocrStatus) setOcrStatus(f.ocrStatus.text, f.ocrStatus.cls);
   else setOcrStatus(isEdit ? '「読み取る」を押すと、画像から金額と日付を読み取ります' : '');
   $('#btnOcr').disabled = false;
+  show('form', isEdit ? `${kindWord(d.kind)}の詳細` : '内容の入力');
   renderOcrUi();
-  show('form', isEdit ? '領収書の詳細' : '内容の入力');
+  renderKindUi();
   fillPayeeList();
 }
 
 function readForm() {
   const f = state.form;
   if (!f) return;
+  const kind = (f.data && f.data.kind) || 'receipt';
   f.data = {
+    kind,
     date: $('#fDate').value,
     amount: $('#fAmount').value,
     payee: $('#fPayee').value.trim(),
     category: $('#fCategory').value,
     memo: $('#fMemo').value.trim(),
+    dueDate: kind === 'invoice' ? $('#fDue').value : '',
+    paidAt: kind === 'invoice' && $('#fPaid').checked ? ($('#fPaidDate').value || todayStr()) : '',
   };
+}
+
+// 支払済みかどうか以外の中身が変わったか（支払済みにしただけなら「修正」にしない）
+function contentChanged(r, d) {
+  return d.date !== r.date || parseAmount(d.amount) !== r.amount || d.payee !== (r.payee || '')
+    || d.category !== (r.category || '') || d.memo !== (r.memo || '')
+    || d.kind !== kindOf(r) || (d.dueDate || '') !== (r.dueDate || '');
 }
 
 function isFormDirty() {
@@ -1134,8 +1267,7 @@ function isFormDirty() {
   if (!f || f.mode !== 'edit') return false;
   if (f.newEdit) return true;
   const r = f.record, d = f.data;
-  return d.date !== r.date || parseAmount(d.amount) !== r.amount || d.payee !== (r.payee || '')
-    || d.category !== (r.category || '') || d.memo !== (r.memo || '');
+  return contentChanged(r, d) || (d.paidAt || '') !== (r.paidAt || '');
 }
 
 function closeForm() {
@@ -1147,9 +1279,12 @@ function closeForm() {
 async function saveForm() {
   readForm();
   const f = state.form, d = f.data;
-  if (!d.date) { alert('日付を入れてください'); return; }
+  const inv = d.kind === 'invoice';
+  if (!d.date) { alert(inv ? '請求日を入れてください' : '日付を入れてください'); return; }
+  if (inv && !d.dueDate) { alert('支払予定日を入れてください'); return; }
   const amount = parseAmount(d.amount);
   if (amount === null && !confirm('金額が入っていません。このまま保存しますか？')) return;
+  const kindFields = { kind: d.kind, dueDate: inv ? d.dueDate : '', paidAt: inv ? (d.paidAt || '') : '' };
   if (f.mode === 'new' && !state.settings.userName) await ensureName();
   const now = new Date().toISOString();
   busy('保存しています…');
@@ -1159,19 +1294,24 @@ async function saveForm() {
       const rec = {
         id: newId(), date: d.date, amount: amount || 0, payee: d.payee, category: d.category, memo: d.memo,
         createdAt: now, updatedAt: now, edit: f.edit, blur: f.blur,
-        owner: state.settings.userName || '', deviceId: state.settings.deviceId,
+        owner: state.settings.userName || '', deviceId: state.settings.deviceId, ...kindFields,
       };
       await DB.saveReceipt(rec, { orig: f.origBlob, img: f.imgBlob, thumb: f.thumbBlob });
-      if (d.category) setSetting('lastCategory', d.category);
+      if (d.category && !inv) setSetting('lastCategory', d.category);
+      setSetting('lastKind', d.kind);
       discardCap();
       closeForm();
       requestPersist();
       busy(false);
       await openTab('home');
-      toast(`保存しました（${jpDate(rec.date)} ${yen(rec.amount)}）`);
+      toast(inv ? `請求書として保存しました（${jpDate(rec.dueDate)}払い ${yen(rec.amount)}）`
+        : `保存しました（${jpDate(rec.date)} ${yen(rec.amount)}）`);
     } else {
+      // 支払済みにしただけなら更新日時は変えない（スタッフの修正と食い違わないように）
+      const changed = !!f.newEdit || contentChanged(f.record, d);
       const rec = Object.assign({}, f.record, {
-        date: d.date, amount: amount || 0, payee: d.payee, category: d.category, memo: d.memo, updatedAt: now,
+        date: d.date, amount: amount || 0, payee: d.payee, category: d.category, memo: d.memo, ...kindFields,
+        updatedAt: changed ? now : f.record.updatedAt,
       });
       const blobs = {};
       if (f.newEdit) {
@@ -1183,6 +1323,7 @@ async function saveForm() {
       await DB.saveReceipt(rec, blobs);
       closeForm();
       state.listMonth = ymOf(rec.date);
+      state.listKind = kindOf(rec);
       busy(false);
       await openTab('list');
       toast('変更を保存しました');
@@ -1202,13 +1343,17 @@ async function openRecord(id) {
     if (!rec || !img) throw new Error('データが見つかりません');
     state.form = {
       mode: 'edit', record: rec, imgBlob: img,
-      data: { date: rec.date, amount: String(rec.amount ?? ''), payee: rec.payee || '', category: rec.category || '', memo: rec.memo || '' },
+      data: {
+        kind: kindOf(rec), date: rec.date, amount: String(rec.amount ?? ''), payee: rec.payee || '', category: rec.category || '', memo: rec.memo || '',
+        dueDate: rec.dueDate || '', paidAt: rec.paidAt || '',
+      },
+      // 支払予定日が「翌月15日」のままなら、請求日を直したときに一緒に直す
+      auto: { due: isInvoice(rec) && rec.dueDate === nextMonth15(rec.date) },
     };
     openForm();
     // スタッフから取り込んだ領収書には元の写真がないので「加工をやり直す」は出さない
     $('#btnRedo').hidden = rec.hasOrig === false;
     $('#btnViewOrig').hidden = rec.hasOrig === false;
-    if (!isMine(rec)) $('#title').textContent = `領収書の詳細（${ownerOf(rec)}さん）`;
   } catch (e) {
     showError(e, '読み込み');
   } finally {
@@ -1237,7 +1382,7 @@ async function deleteRecord() {
   const f = state.form;
   if (!f || f.mode !== 'edit') return;
   const r = f.record;
-  if (!confirm(`この領収書を削除しますか？\n\n${jpDate(r.date)}　${yen(r.amount)}　${r.payee || ''}\n\n削除すると元に戻せません。`)) return;
+  if (!confirm(`この${kindWord(kindOf(r))}を削除しますか？\n\n${jpDate(r.date)}　${yen(r.amount)}　${r.payee || ''}\n\n削除すると元に戻せません。`)) return;
   try {
     await DB.deleteReceipt(r.id);
     closeForm();
@@ -1264,76 +1409,201 @@ function closeViewer() {
 async function renderHome() {
   const all = await DB.allReceipts();
   const ym = ymOf(todayStr());
-  const items = all.filter(r => r.date && r.date.startsWith(ym));
+  // ホームの合計は現金の領収書だけ
+  const items = all.filter(r => !isInvoice(r) && r.date && r.date.startsWith(ym));
   const total = items.reduce((s, r) => s + (r.amount || 0), 0);
   const [y, m] = ym.split('-');
   $('#homeSummary').innerHTML = '';
   const left = document.createElement('div');
-  left.innerHTML = `<div class="sub">${y}年${Number(m)}月（${items.length}件）</div><b>${yen(total)}</b>`;
+  left.innerHTML = `<div class="sub">${y}年${Number(m)}月の領収書（${items.length}件）</div><b>${yen(total)}</b>`;
   const btn = document.createElement('button');
   btn.className = 'btn';
   btn.type = 'button';
   btn.textContent = '一覧を見る ›';
-  btn.onclick = () => { state.listMonth = ym; openTab('list'); };
+  btn.onclick = () => { state.listMonth = ym; state.listKind = 'receipt'; openTab('list'); };
   $('#homeSummary').append(left, btn);
+  // 未払いの請求書
+  const unpaid = all.filter(r => isInvoice(r) && !r.paidAt);
+  const box = $('#homeInvoice');
+  box.innerHTML = '';
+  box.hidden = !unpaid.length;
+  if (unpaid.length) {
+    const next = unpaid.map(r => r.dueDate || '').filter(Boolean).sort()[0];
+    const nextItems = unpaid.filter(r => r.dueDate === next);
+    const l = document.createElement('div');
+    l.innerHTML = `<div class="sub">📄 未払いの請求書 ${unpaid.length}件</div>` +
+      `<b>${next ? `${jpDate(next)}払い ` : ''}${yen(nextItems.reduce((s, r) => s + (r.amount || 0), 0))}</b>`;
+    const b = document.createElement('button');
+    b.className = 'btn';
+    b.type = 'button';
+    b.textContent = '見る ›';
+    b.onclick = () => { state.listKind = 'invoice'; state.listMonth = oldestUnpaidMonth(all) || ym; openTab('list'); };
+    box.append(l, b);
+  }
+}
+
+// 未払いの請求書のうち、いちばん古い請求月
+function oldestUnpaidMonth(all) {
+  const ds = all.filter(r => isInvoice(r) && !r.paidAt && r.date).map(r => r.date).sort();
+  return ds.length ? ymOf(ds[0]) : null;
 }
 
 // ---------- 一覧 ----------
+function buildRow(r) {
+  const li = document.createElement('li');
+  const img = document.createElement('img');
+  img.alt = '';
+  const main = document.createElement('div');
+  main.className = 'rec-main';
+  const p = document.createElement('div');
+  p.className = 'rec-payee';
+  p.textContent = r.payee || (isInvoice(r) ? '（取引先なし）' : '（支払先なし）');
+  const sub = document.createElement('div');
+  sub.className = 'rec-sub';
+  sub.textContent = isInvoice(r)
+    ? `請求 ${shortDate(r.date)} → ${shortDate(r.dueDate)}払い　${r.category || '科目なし'}　👤${ownerOf(r)}`
+    : `${jpDate(r.date)}　${r.category || '科目なし'}　👤${ownerOf(r)}`;
+  const addBadge = (cls, text) => {
+    const b = document.createElement('span');
+    b.className = 'badge ' + cls;
+    b.textContent = text;
+    sub.appendChild(b);
+  };
+  if (isInvoice(r)) {
+    if (r.paidAt) addBadge('paid', `✓支払済み ${shortDate(r.paidAt)}`);
+    else addBadge('unpaid', '未払い');
+  }
+  if (!isMine(r)) addBadge('imported', '取り込み');
+  else if (r.sharedAt && (r.updatedAt || '') > r.sharedAt) addBadge('edited', '共有後に修正');
+  else if (r.sharedAt) addBadge('shared', '✓共有済み');
+  main.append(p, sub);
+  const amt = document.createElement('div');
+  amt.className = 'rec-amt';
+  amt.textContent = yen(r.amount);
+  const share = document.createElement('button');
+  share.type = 'button';
+  share.className = 'rec-share';
+  share.textContent = '📤';
+  share.setAttribute('aria-label', `この${kindWord(kindOf(r))}を保存`);
+  share.onclick = e => { e.stopPropagation(); shareRecord(r.id); };
+  li.append(img, main, amt, share);
+  li.onclick = () => openRecord(r.id);
+  DB.getBlob(r.id, 'thumb').then(b => {
+    if (!b) return;
+    const u = URL.createObjectURL(b);
+    state.listUrls.push(u);
+    img.src = u;
+  }).catch(() => {});
+  return li;
+}
+
 async function renderList() {
   if (!state.listMonth) state.listMonth = ymOf(todayStr());
+  const kind = state.listKind === 'invoice' ? 'invoice' : 'receipt';
   const ym = state.listMonth;
   const [y, m] = ym.split('-');
   $('#monthLabel').textContent = `${y}年${Number(m)}月`;
   const all = await DB.allReceipts();
   renderOwnerFilter(all);
-  const items = all.filter(r => r.date && r.date.startsWith(ym) && ownerMatch(r))
+  document.querySelectorAll('#listKindSeg button').forEach(b => b.classList.toggle('on', b.dataset.kind === kind));
+  const unpaidAll = all.filter(r => isInvoice(r) && !r.paidAt).length;
+  $('#invoiceTabNote').textContent = unpaidAll ? `未払い ${unpaidAll}件` : 'あとで振込';
+  const items = all.filter(r => kindOf(r) === kind && r.date && r.date.startsWith(ym) && ownerMatch(r))
     .sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || '').localeCompare(a.createdAt || ''));
   const total = items.reduce((s, r) => s + (r.amount || 0), 0);
   $('#monthTotal').textContent = yen(total);
-  $('#monthCount').textContent = `${items.length}件`;
+  $('#monthTotalLabel').textContent = kind === 'invoice' ? 'この月の請求書の合計（請求日で集計）' : 'この月の合計';
+  const unpaid = items.filter(r => isInvoice(r) && !r.paidAt);
+  $('#monthCount').textContent = kind === 'invoice' && unpaid.length
+    ? `${items.length}件（未払い ${unpaid.length}件 ${yen(unpaid.reduce((s, r) => s + (r.amount || 0), 0))}）` : `${items.length}件`;
   state.listUrls.forEach(u => URL.revokeObjectURL(u));
   state.listUrls = [];
   const ul = $('#recList');
   ul.innerHTML = '';
+  const groups = $('#invoiceGroups');
+  groups.innerHTML = '';
   $('#listEmpty').hidden = items.length > 0;
-  for (const r of items) {
-    const li = document.createElement('li');
-    const img = document.createElement('img');
-    img.alt = '';
-    const main = document.createElement('div');
-    main.className = 'rec-main';
-    const p = document.createElement('div');
-    p.className = 'rec-payee';
-    p.textContent = r.payee || '（支払先なし）';
-    const sub = document.createElement('div');
-    sub.className = 'rec-sub';
-    sub.textContent = `${jpDate(r.date)}　${r.category || '科目なし'}　👤${ownerOf(r)}`;
-    const badge = document.createElement('span');
-    badge.className = 'badge';
-    if (!isMine(r)) { badge.classList.add('imported'); badge.textContent = '取り込み'; }
-    else if (r.sharedAt && (r.updatedAt || '') > r.sharedAt) { badge.classList.add('edited'); badge.textContent = '共有後に修正'; }
-    else if (r.sharedAt) { badge.classList.add('shared'); badge.textContent = '✓共有済み'; }
-    if (badge.textContent) sub.appendChild(badge);
-    main.append(p, sub);
-    const amt = document.createElement('div');
-    amt.className = 'rec-amt';
-    amt.textContent = yen(r.amount);
-    const share = document.createElement('button');
-    share.type = 'button';
-    share.className = 'rec-share';
-    share.textContent = '📤';
-    share.setAttribute('aria-label', 'この領収書を保存');
-    share.onclick = e => { e.stopPropagation(); shareRecord(r.id); };
-    li.append(img, main, amt, share);
-    li.onclick = () => openRecord(r.id);
-    ul.appendChild(li);
-    DB.getBlob(r.id, 'thumb').then(b => {
-      if (!b) return;
-      const u = URL.createObjectURL(b);
-      state.listUrls.push(u);
-      img.src = u;
-    }).catch(() => {});
+  $('#listEmpty').textContent = `この月の${kindWord(kind)}はありません`;
+  if (kind === 'receipt') {
+    for (const r of items) ul.appendChild(buildRow(r));
+    return;
   }
+  // 請求書：支払予定日ごとにまとめる
+  const byDue = new Map();
+  for (const r of items) {
+    const k = r.dueDate || '';
+    if (!byDue.has(k)) byDue.set(k, []);
+    byDue.get(k).push(r);
+  }
+  for (const due of [...byDue.keys()].sort()) {
+    const list = byDue.get(due);
+    const sum = list.reduce((s, r) => s + (r.amount || 0), 0);
+    const notPaid = list.filter(r => !r.paidAt);
+    const card = document.createElement('div');
+    card.className = 'card pay-group' + (notPaid.length ? '' : ' done');
+    const h = document.createElement('div');
+    h.className = 'pay-head';
+    h.innerHTML = `<div><b>${due ? jpDate(due) + '払い' : '支払予定日なし'}</b><div class="sub">${list.length}件　${
+      notPaid.length ? `未払い ${notPaid.length}件` : '✓すべて支払済み'}</div></div><b class="pay-sum">${yen(sum)}</b>`;
+    card.appendChild(h);
+    // 取引先ごとの合計（振込のときに見る）
+    const byPayee = new Map();
+    for (const r of list) byPayee.set(r.payee || '（取引先なし）', (byPayee.get(r.payee || '（取引先なし）') || 0) + (r.amount || 0));
+    const pl = document.createElement('div');
+    pl.className = 'pay-payees';
+    for (const [name, amt] of byPayee) {
+      const row = document.createElement('div');
+      const n = list.filter(r => (r.payee || '（取引先なし）') === name).length;
+      row.innerHTML = '<span></span><span></span>';
+      row.children[0].textContent = `${name}（${n}件）`;
+      row.children[1].textContent = yen(amt);
+      pl.appendChild(row);
+    }
+    card.appendChild(pl);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    if (notPaid.length) {
+      btn.className = 'btn primary';
+      btn.textContent = `✓ 振り込んだので支払済みにする（${notPaid.length}件）`;
+      btn.onclick = () => markPaid(notPaid, due).catch(e => showError(e, '変更'));
+    } else {
+      btn.className = 'btn small';
+      btn.textContent = '未払いに戻す';
+      btn.onclick = () => markUnpaid(list, due).catch(e => showError(e, '変更'));
+    }
+    card.appendChild(btn);
+    const sub = document.createElement('ul');
+    sub.className = 'rec-list';
+    for (const r of list) sub.appendChild(buildRow(r));
+    card.appendChild(sub);
+    groups.appendChild(card);
+  }
+}
+
+// まとめて支払済みにする（更新日時は変えない＝スタッフとの「修正」のやり取りに影響させない）
+async function markPaid(list, due) {
+  const sum = list.reduce((s, r) => s + (r.amount || 0), 0);
+  const today = todayStr();
+  const ok = await sheet({
+    title: `${due ? jpDate(due) + '払いの' : ''}請求書 ${list.length}件（合計 ${yen(sum)}）を支払済みにしますか？`,
+    text: '振込が終わってから押してください。',
+    buttons: [
+      { label: `✓ 今日（${jpDate(today)}）支払った`, value: today, primary: true },
+      ...(due && due < today ? [{ label: `✓ 支払予定日（${jpDate(due)}）に支払った`, value: due }] : []),
+      { label: 'やめる', value: null },
+    ],
+  });
+  if (!ok) return;
+  for (const r of list) await DB.saveReceipt(Object.assign({}, r, { paidAt: ok }), {});
+  await renderList();
+  toast(`${list.length}件を支払済みにしました`);
+}
+
+async function markUnpaid(list, due) {
+  if (!confirm(`${due ? jpDate(due) + '払いの' : ''}請求書 ${list.length}件を「未払い」に戻しますか？`)) return;
+  for (const r of list) await DB.saveReceipt(Object.assign({}, r, { paidAt: '' }), {});
+  await renderList();
+  toast('未払いに戻しました');
 }
 
 // 登録者の絞り込み（all＝全員 / me＝自分 / それ以外＝その名前）
@@ -1518,6 +1788,29 @@ function bindEvents() {
   $('#fDate').addEventListener('input', () => { markUser('date'); renderOcrUi(); });
   $('#fDate').addEventListener('change', () => { markUser('date'); renderOcrUi(); });
   $('#fCategory').addEventListener('change', () => { markUser('category'); renderCategoryNote(); });
+  $('#kindSeg').addEventListener('click', e => {
+    const b = e.target.closest('button[data-kind]');
+    if (b) setKind(b.dataset.kind);
+  });
+  $('#fDue').addEventListener('input', () => { markUser('due'); updateDue(); });
+  $('#fDue').addEventListener('change', () => { markUser('due'); updateDue(); });
+  $('#fPaid').addEventListener('change', () => {
+    if ($('#fPaid').checked && !$('#fPaidDate').value) $('#fPaidDate').value = todayStr();
+    $('#fPaidDate').hidden = !$('#fPaid').checked;
+  });
+  $('#listKindSeg').addEventListener('click', e => {
+    const b = e.target.closest('button[data-kind]');
+    if (!b || state.listKind === b.dataset.kind) return;
+    state.listKind = b.dataset.kind;
+    // 請求書を開いたら、まだ払っていない一番古い月を見せる
+    if (state.listKind === 'invoice') {
+      DB.allReceipts().then(all => {
+        const m = oldestUnpaidMonth(all);
+        if (m) state.listMonth = m;
+        return renderList();
+      }).catch(err => showError(err, '表示'));
+    } else renderList().catch(err => showError(err, '表示'));
+  });
   $('#fPayee').addEventListener('input', () => suggestCategory());
   $('#fPayee').addEventListener('change', () => suggestCategory());
   $('#fMemo').addEventListener('input', () => suggestCategory());

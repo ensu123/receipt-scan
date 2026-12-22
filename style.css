@@ -305,6 +305,26 @@ input.auto, select.auto { background: #fff8e1; border: 2px solid #ffb300; }
 .badge.shared { background: #e8f5e9; color: #2e7d32; }
 .badge.edited { background: #fff3e0; color: #e65100; }
 .badge.imported { background: #e3f2fd; color: #1565c0; }
+.badge.paid { background: #e8f5e9; color: #2e7d32; }
+.badge.unpaid { background: #ffebee; color: #c62828; }
+
+/* 領収書／請求書の切り替え */
+.kind-seg { margin-bottom: 10px; }
+.kind-seg button.on[data-kind="invoice"] { color: #6a1b9a; }
+.invoice-summary b { color: #6a1b9a; }
+#scr-form .kind-seg + .card { margin-top: 0; }
+.check { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+.check input { width: 24px; height: 24px; min-height: 0; }
+/* 請求書：支払日ごとのまとまり */
+.pay-group { display: flex; flex-direction: column; gap: 10px; border-left: 5px solid #8e24aa; }
+.pay-group.done { border-left-color: #43a047; opacity: .92; }
+.pay-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.pay-head b { font-size: 17px; }
+.pay-sum { font-size: 22px !important; color: #6a1b9a; }
+.pay-group.done .pay-sum { color: #2e7d32; }
+.pay-payees { background: #f6f1fa; border-radius: 10px; padding: 8px 12px; font-size: 15px; }
+.pay-payees div { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
+.pay-payees div span:last-child { font-weight: 700; }
 .rec-share {
   flex: none; border: 1px solid var(--line); background: #fff; border-radius: 10px;
   width: 44px; height: 44px; font-size: 18px;
