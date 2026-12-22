@@ -216,5 +216,127 @@ const Exporter = (() => {
     return 'downloaded';
   }
 
-  return { baseName, uniqueNamer, makeCsv, makeZip, makePdf, shareNow, canShareFiles };
+  // ---------- ZIP を読む（スタッフから受け取ったファイル用） ----------
+  async function readZip(blob) {
+    const u = new Uint8Array(await blob.arrayBuffer());
+    const dv = new DataView(u.buffer);
+    let e = -1;
+    for (let i = u.length - 22; i >= Math.max(0, u.length - 65557); i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { e = i; break; }
+    }
+    if (e < 0) throw new Error('ZIP ファイルではありません');
+    const n = dv.getUint16(e + 10, true);
+    let p = dv.getUint32(e + 16, true);
+    const dec = new TextDecoder();
+    const files = new Map();
+    for (let i = 0; i < n; i++) {
+      if (dv.getUint32(p, true) !== 0x02014b50) throw new Error('ファイルが壊れています');
+      const method = dv.getUint16(p + 10, true);
+      const csize = dv.getUint32(p + 20, true);
+      const nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true);
+      const off = dv.getUint32(p + 42, true);
+      const name = dec.decode(u.subarray(p + 46, p + 46 + nl));
+      const start = off + 30 + dv.getUint16(off + 26, true) + dv.getUint16(off + 28, true);
+      files.set(name, { method, data: u.subarray(start, start + csize) });
+      p += 46 + nl + xl + cl;
+    }
+    return {
+      names: [...files.keys()],
+      async get(name) {
+        const f = files.get(name);
+        if (!f) return null;
+        if (f.method === 0) return f.data;
+        if (f.method === 8) {
+          if (!window.DecompressionStream) throw new Error('この端末では圧縮された ZIP を読めません');
+          const s = new Blob([f.data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+          return new Uint8Array(await new Response(s).arrayBuffer());
+        }
+        throw new Error('対応していない形式の ZIP です');
+      },
+    };
+  }
+
+  // ---------- Excel（.xlsx）を作る ----------
+  // rows: [{ date, amount, payee, category, owner, memo, image }]
+  function xmlEsc(s) {
+    return String(s ?? '')
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+      .replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  }
+  function excelDate(s) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || '');
+    if (!m) return null;
+    return (Date.UTC(+m[1], +m[2] - 1, +m[3]) - Date.UTC(1899, 11, 30)) / 86400000;
+  }
+
+  function makeXlsx(rows, sheetName) {
+    const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+    const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const str = (ref, v, s) => `<c r="${ref}" t="inlineStr"${s ? ` s="${s}"` : ''}><is><t xml:space="preserve">${xmlEsc(v)}</t></is></c>`;
+    const num = (ref, v, s) => `<c r="${ref}"${s ? ` s="${s}"` : ''}><v>${v}</v></c>`;
+    const head = ['日付', '金額', '支払先', '勘定科目', '登録者', 'メモ', '画像ファイル名'];
+    let data = `<row r="1">${head.map((h, i) => str(String.fromCharCode(65 + i) + '1', h, 1)).join('')}</row>`;
+    let total = 0;
+    rows.forEach((r, i) => {
+      const n = i + 2;
+      const d = excelDate(r.date);
+      total += Number(r.amount) || 0;
+      data += `<row r="${n}">` +
+        (d === null ? str('A' + n, r.date || '') : num('A' + n, d, 2)) +
+        num('B' + n, Number(r.amount) || 0, 3) +
+        str('C' + n, r.payee) + str('D' + n, r.category) + str('E' + n, r.owner) +
+        str('F' + n, r.memo) + str('G' + n, r.image) + '</row>';
+    });
+    const tr = rows.length + 2;
+    data += `<row r="${tr}">${str('A' + tr, '合計', 1)}` +
+      `<c r="B${tr}" s="4"><f>SUM(B2:B${Math.max(2, tr - 1)})</f><v>${total}</v></c></row>`;
+    const widths = [12, 12, 26, 14, 12, 30, 44];
+    const sheet = X + `<worksheet xmlns="${NS}">` +
+      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+      `<cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>` +
+      `<sheetData>${data}</sheetData></worksheet>`;
+    const safeName = String(sheetName || '領収書').replace(/[\[\]:*?\/\\]/g, '').slice(0, 31) || '領収書';
+    const workbook = X + `<workbook xmlns="${NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+      `<sheets><sheet name="${xmlEsc(safeName)}" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+    const wbRels = X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+      '</Relationships>';
+    const rootRels = X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+      '</Relationships>';
+    const types = X + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+      '<Default Extension="xml" ContentType="application/xml"/>' +
+      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+      '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+      '</Types>';
+    // 書式：0=標準 1=太字 2=日付 3=金額(3桁区切り) 4=太字の金額
+    const styles = X + `<styleSheet xmlns="${NS}">` +
+      '<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy/mm/dd"/></numFmts>' +
+      '<fonts count="2"><font><sz val="11"/><name val="Yu Gothic"/><family val="3"/><charset val="128"/></font>' +
+      '<font><b/><sz val="11"/><name val="Yu Gothic"/><family val="3"/><charset val="128"/></font></fonts>' +
+      '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+      '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      '<cellXfs count="5">' +
+      '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+      '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>' +
+      '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' +
+      '<xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' +
+      '<xf numFmtId="3" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>' +
+      '</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+    const zip = makeZip([
+      { name: '[Content_Types].xml', data: enc.encode(types) },
+      { name: '_rels/.rels', data: enc.encode(rootRels) },
+      { name: 'xl/workbook.xml', data: enc.encode(workbook) },
+      { name: 'xl/_rels/workbook.xml.rels', data: enc.encode(wbRels) },
+      { name: 'xl/styles.xml', data: enc.encode(styles) },
+      { name: 'xl/worksheets/sheet1.xml', data: enc.encode(sheet) },
+    ]);
+    return new Blob([zip], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  }
+
+  return { baseName, uniqueNamer, makeCsv, makeZip, readZip, makeXlsx, makePdf, shareNow, canShareFiles };
 })();

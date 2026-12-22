@@ -276,7 +276,19 @@ input.auto { background: #fff8e1; border: 2px solid #ffb300; }
 .btn.primary .desc { color: #dbe7f7; }
 .btn.col { flex-direction: column; gap: 2px; }
 
+/* 使い方 */
+.help ol { margin: 0; padding-left: 1.4em; display: flex; flex-direction: column; gap: 8px; font-size: 15px; line-height: 1.55; }
+.warn-text { color: var(--danger); font-size: 13px; }
+
+/* 名前の入力（パネル内） */
+.sheet-input { font-size: 18px; margin-bottom: 4px; }
+
 /* 一覧 */
+.owner-filter select { flex: 1; min-height: 44px; }
+.badge { display: inline-block; font-size: 11px; font-weight: 700; border-radius: 10px; padding: 1px 7px; margin-left: 4px; }
+.badge.shared { background: #e8f5e9; color: #2e7d32; }
+.badge.edited { background: #fff3e0; color: #e65100; }
+.badge.imported { background: #e3f2fd; color: #1565c0; }
 .rec-share {
   flex: none; border: 1px solid var(--line); background: #fff; border-radius: 10px;
   width: 44px; height: 44px; font-size: 18px;

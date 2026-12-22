@@ -1,7 +1,7 @@
 'use strict';
 /* 画面の動き（撮影 → 四隅 → 仕上がり → 入力 → 保存、一覧、設定） */
 
-const APP_VERSION = '0.2.1';
+const APP_VERSION = '0.3.0';
 const JPEG_QUALITY = 0.92;
 const DEFAULT_SETTINGS = {
   categories: ['仕入高', '荷造運賃', '消耗品費', '旅費交通費', '通信費', '雑費'],
@@ -9,7 +9,10 @@ const DEFAULT_SETTINGS = {
   lastMode: 'auto',
   lastStrength: 50,
   lastCategory: '',
+  userName: '',     // 使う人の名前（登録者）
+  deviceId: '',     // この iPhone の番号（自分の領収書かスタッフの領収書かを見分ける）
 };
+const SHARE_FORMAT = 'receipt-scan-share';
 
 const $ = sel => document.querySelector(sel);
 const state = {
@@ -73,7 +76,12 @@ async function loadSettings() {
     s[k] = await DB.getSetting(k, JSON.parse(JSON.stringify(DEFAULT_SETTINGS[k])));
   }
   state.settings = s;
+  if (!s.deviceId) await setSetting('deviceId', 'd' + newId() + Math.random().toString(36).slice(2, 8));
 }
+
+// 自分（この iPhone）で登録した領収書か
+function isMine(r) { return !r.deviceId || r.deviceId === state.settings.deviceId; }
+function ownerOf(r) { return isMine(r) ? (state.settings.userName || r.owner || '自分') : (r.owner || '不明'); }
 function setSetting(k, v) {
   state.settings[k] = v;
   return DB.setSetting(k, v).catch(e => console.error(e));
@@ -87,6 +95,7 @@ const SCREENS = {
   form:     { title: '内容の入力', back: true, flow: true },
   list:     { title: '領収書の一覧', tab: 'list' },
   settings: { title: '設定', tab: 'settings' },
+  help:     { title: '使い方', back: true },
 };
 function show(name, title) {
   const conf = SCREENS[name];
@@ -129,7 +138,68 @@ async function goBack() {
         await openTab('list');
       }
       break;
+    case 'help':
+      await openTab(state.helpFrom || 'home');
+      break;
   }
+}
+
+function openHelp() {
+  if (state.screen !== 'help') state.helpFrom = state.screen;
+  show('help');
+}
+
+// ---------- 使う人の名前 ----------
+function askName(first) {
+  return new Promise(resolve => {
+    $('#sheetTitle').textContent = first ? 'はじめに：使う人の名前を入れてください' : '使う人の名前';
+    $('#sheetText').textContent = '領収書を保存するとき「登録者」として記録されます。\nスタッフとデータをやり取りするとき、誰の領収書かわかるようにするためです。';
+    const box = $('#sheetButtons');
+    box.innerHTML = '';
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = 'sheet-input';
+    inp.placeholder = '例：山田';
+    inp.value = state.settings.userName || '';
+    const ok = document.createElement('button');
+    ok.type = 'button';
+    ok.className = 'btn primary';
+    ok.textContent = '決定';
+    const later = document.createElement('button');
+    later.type = 'button';
+    later.className = 'btn';
+    later.textContent = 'あとで';
+    const close = v => { $('#sheet').hidden = true; resolve(v); };
+    ok.onclick = () => {
+      const v = inp.value.trim();
+      if (!v) { inp.focus(); return; }
+      close(v);
+    };
+    later.onclick = () => close(null);
+    box.append(inp, ok, later);
+    $('#sheet').hidden = false;
+  });
+}
+
+async function saveUserName(name) {
+  const old = state.settings.userName;
+  await setSetting('userName', name);
+  // 自分の領収書の「登録者」もそろえる
+  const all = await DB.allReceipts();
+  for (const r of all) {
+    if (isMine(r) && r.owner !== name) {
+      await DB.saveReceipt(Object.assign({}, r, { owner: name, deviceId: state.settings.deviceId }), {});
+    }
+  }
+  if (old !== name) toast(`名前を「${name}」にしました`);
+}
+
+async function ensureName() {
+  if (state.settings.userName) return true;
+  const v = await askName(true);
+  if (!v) return false;
+  await saveUserName(v);
+  return true;
 }
 
 // ---------- 撮影 ----------
@@ -424,7 +494,8 @@ async function offerShare(files, title, hint) {
     });
     if (res === 'retry') return offerShare(files, title, hint);
     afterShare(res);
-  } catch (e) { showError(e, '保存'); }
+    return res;
+  } catch (e) { showError(e, '保存'); return 'error'; }
 }
 
 // 詳細画面の「この領収書を保存」：画像は手元にあるので、すぐに共有画面を開ける
@@ -459,7 +530,7 @@ async function exportMonth() {
   const label = `${y}年${Number(m)}月`;
   let recs;
   try {
-    recs = (await DB.allReceipts()).filter(r => r.date && r.date.startsWith(ym))
+    recs = (await DB.allReceipts()).filter(r => r.date && r.date.startsWith(ym) && ownerMatch(r))
       .sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || '').localeCompare(b.createdAt || ''));
   } catch (e) { showError(e, '読み込み'); return; }
   if (!recs.length) { alert(`${label}の領収書はありません`); return; }
@@ -503,6 +574,251 @@ async function exportMonth() {
     }
     busy(false);
     await offerShare(files, `領収書 ${label}`, hint);
+  } catch (e) {
+    showError(e, '書き出し');
+  } finally {
+    busy(false);
+  }
+}
+
+// ---------- スタッフとの共有：書き出す ----------
+const HINT_LINE = '共有画面で「LINE」を選び、送る相手（トークルーム）を選んで送信してください。\nLINE が見当たらないときは、アイコンの列を右にスクロールするか「その他」から選べます。';
+
+function compactDate(d) { return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}`; }
+
+async function exportForShare() {
+  if (!(await ensureName())) { alert('名前を入れると書き出せます'); return; }
+  let mine;
+  try {
+    mine = (await DB.allReceipts()).filter(isMine)
+      .sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || '').localeCompare(b.createdAt || ''));
+  } catch (e) { showError(e, '読み込み'); return; }
+  if (!mine.length) { alert('まだ領収書が保存されていません'); return; }
+  const ym = state.screen === 'list' && state.listMonth ? state.listMonth : ymOf(todayStr());
+  const [y, m] = ym.split('-');
+  const monthLabel = `${y}年${Number(m)}月`;
+  const notSent = mine.filter(r => !r.sharedAt || (r.updatedAt || '') > r.sharedAt);
+  const inMonth = mine.filter(r => r.date.startsWith(ym));
+  const sum = list => yen(list.reduce((s, r) => s + (r.amount || 0), 0));
+  const choice = await sheet({
+    title: '共有用に書き出す',
+    text: 'どの領収書を送りますか？',
+    buttons: [
+      { label: '🆕 まだ送っていない分', desc: `前回の書き出し以降に登録・修正したもの：${notSent.length}件（${sum(notSent)}）`, value: 'new', primary: true },
+      { label: `📅 ${monthLabel}の分`, desc: `${inMonth.length}件（${sum(inMonth)}）`, value: 'month' },
+      { label: '📚 全部', desc: `${mine.length}件（${sum(mine)}）`, value: 'all' },
+      { label: 'やめる', value: null },
+    ],
+  });
+  if (!choice) return;
+  const recs = choice === 'new' ? notSent : choice === 'month' ? inMonth : mine;
+  if (!recs.length) { alert('送る領収書がありません'); return; }
+  busy('まとめています…');
+  await paint();
+  let file;
+  try {
+    const enc = new TextEncoder();
+    const entries = [];
+    const list = [];
+    for (let i = 0; i < recs.length; i++) {
+      busy(`まとめています…（${i + 1}/${recs.length}）`);
+      const r = recs[i];
+      const img = await DB.getBlob(r.id, 'img');
+      if (!img) continue;
+      const path = `images/${r.id}.jpg`;   // ZIP の中の名前は英数字だけ（文字化け防止）
+      entries.push({ name: path, data: new Uint8Array(await img.arrayBuffer()) });
+      list.push({
+        id: r.id, date: r.date, amount: r.amount || 0, payee: r.payee || '', category: r.category || '', memo: r.memo || '',
+        owner: state.settings.userName, deviceId: state.settings.deviceId,
+        createdAt: r.createdAt, updatedAt: r.updatedAt, image: path,
+      });
+    }
+    const manifest = {
+      format: SHARE_FORMAT, version: 1, appVersion: APP_VERSION,
+      from: { name: state.settings.userName, deviceId: state.settings.deviceId },
+      exportedAt: new Date().toISOString(), records: list,
+    };
+    entries.unshift({ name: 'receipt-scan.json', data: enc.encode(JSON.stringify(manifest)) });
+    const name = state.settings.userName.replace(/[\\/:*?"<>|\s　]+/g, '');
+    file = new File([Exporter.makeZip(entries)], `領収書共有_${name}_${compactDate(new Date())}.zip`, { type: 'application/zip' });
+  } catch (e) {
+    busy(false);
+    showError(e, '書き出し');
+    return;
+  }
+  busy(false);
+  const res = await offerShare([file], `領収書（${state.settings.userName}）`, HINT_LINE);
+  if (res === 'shared' || res === 'downloaded') {
+    const now = new Date().toISOString();
+    for (const r of recs) await DB.saveReceipt(Object.assign({}, r, { sharedAt: now }), {});
+    toast(`${recs.length}件に「共有済み」の印をつけました`);
+    if (state.screen === 'list') renderList().catch(() => {});
+  }
+}
+
+// ---------- スタッフとの共有：取り込む ----------
+async function thumbFromBlob(blob) {
+  const { src, preview } = await Imaging.decodePhoto(blob);
+  src.data = null;
+  const b = await Imaging.makeThumb(preview);
+  Imaging.freeCanvas(preview);
+  return b;
+}
+
+async function importShare(file) {
+  busy('ファイルを読み込んでいます…');
+  await paint();
+  let zip, mf;
+  try {
+    zip = await Exporter.readZip(file);
+    const j = await zip.get('receipt-scan.json');
+    if (!j) throw new Error('このアプリの「共有用に書き出す」で作ったファイルではありません');
+    mf = JSON.parse(new TextDecoder().decode(j));
+    if (mf.format !== SHARE_FORMAT || !Array.isArray(mf.records)) throw new Error('このアプリの共有ファイルではありません');
+  } catch (e) {
+    busy(false);
+    showError(e, '読み込み');
+    return;
+  }
+  busy(false);
+  const from = (mf.from && mf.from.name) || '名前なし';
+  if (mf.from && mf.from.deviceId === state.settings.deviceId) {
+    alert('これはこの iPhone で書き出したファイルです（自分の領収書なので取り込む必要はありません）');
+    return;
+  }
+  const existing = new Map((await DB.allReceipts()).map(r => [r.id, r]));
+  const valid = mf.records.filter(r => r && typeof r.id === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.date || ''));
+  const plan = valid.map(r => {
+    const old = existing.get(r.id);
+    return { r, kind: !old ? 'new' : ((r.updatedAt || '') > (old.updatedAt || '') ? 'update' : 'skip') };
+  });
+  const nNew = plan.filter(p => p.kind === 'new').length;
+  const nUpd = plan.filter(p => p.kind === 'update').length;
+  const nSkip = plan.filter(p => p.kind === 'skip').length;
+  const total = valid.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+  if (!nNew && !nUpd) {
+    alert(`${from}さんの領収書 ${valid.length}件は、すべて取り込み済みです。`);
+    return;
+  }
+  const ok = await sheet({
+    title: `${from}さんの領収書 ${valid.length}件（合計 ${yen(total)}）を取り込みますか？`,
+    text: `新しく追加：${nNew}件\n内容を更新：${nUpd}件` + (nSkip ? `\n取り込み済み（そのまま）：${nSkip}件` : ''),
+    buttons: [
+      { label: '📥 取り込む', value: true, primary: true },
+      { label: 'やめる', value: false },
+    ],
+  });
+  if (!ok) return;
+  let done = 0, firstDate = null;
+  try {
+    const todo = plan.filter(p => p.kind !== 'skip');
+    for (let i = 0; i < todo.length; i++) {
+      busy(`取り込んでいます…（${i + 1}/${todo.length}）`);
+      const r = todo[i].r;
+      const data = await zip.get(r.image);
+      if (!data) continue;
+      const img = new Blob([data], { type: 'image/jpeg' });
+      const thumb = await thumbFromBlob(img);
+      const old = existing.get(r.id) || {};
+      const rec = Object.assign({}, old, {
+        id: r.id, date: r.date, amount: Number(r.amount) || 0, payee: String(r.payee || ''),
+        category: String(r.category || ''), memo: String(r.memo || ''),
+        owner: String(r.owner || from), deviceId: String(r.deviceId || (mf.from && mf.from.deviceId) || 'unknown'),
+        createdAt: r.createdAt || new Date().toISOString(), updatedAt: r.updatedAt || new Date().toISOString(),
+        importedAt: new Date().toISOString(), hasOrig: false,
+      });
+      await DB.saveReceipt(rec, { img, thumb });
+      done++;
+      if (!firstDate || rec.date > firstDate) firstDate = rec.date;
+    }
+  } catch (e) {
+    showError(e, '取り込み');
+  } finally {
+    busy(false);
+  }
+  if (done) {
+    requestPersist();
+    state.listMonth = ymOf(firstDate);
+    state.listOwner = 'all';
+    await openTab('list');
+    toast(`${from}さんの領収書を${done}件取り込みました`);
+  }
+}
+
+// ---------- Excel で書き出す ----------
+async function exportExcel() {
+  const ym = state.listMonth;
+  const [y, m] = ym.split('-');
+  const label = `${y}年${Number(m)}月`;
+  let monthRecs;
+  try {
+    monthRecs = (await DB.allReceipts()).filter(r => r.date && r.date.startsWith(ym))
+      .sort((a, b) => a.date.localeCompare(b.date) || ownerOf(a).localeCompare(ownerOf(b)) || (a.createdAt || '').localeCompare(b.createdAt || ''));
+  } catch (e) { showError(e, '読み込み'); return; }
+  if (!monthRecs.length) { alert(`${label}の領収書はありません`); return; }
+  const mineN = monthRecs.filter(isMine).length;
+  const who = await sheet({
+    title: `${label}を Excel で書き出す`,
+    text: '誰の領収書を出しますか？',
+    buttons: [
+      { label: '👥 全員分', desc: `${monthRecs.length}件`, value: 'all', primary: true },
+      { label: '🙋 自分だけ', desc: `${mineN}件`, value: 'me' },
+      { label: '👤 登録者を選ぶ', value: 'pick' },
+      { label: 'やめる', value: null },
+    ],
+  });
+  if (!who) return;
+  let recs = monthRecs, whoLabel = '全員';
+  if (who === 'me') { recs = monthRecs.filter(isMine); whoLabel = state.settings.userName || '自分'; }
+  if (who === 'pick') {
+    const names = [...new Set(monthRecs.map(ownerOf))];
+    const picked = await sheet({
+      title: '登録者を選んでください',
+      buttons: [
+        ...names.map(n => ({ label: n, desc: `${monthRecs.filter(r => ownerOf(r) === n).length}件`, value: n })),
+        { label: 'やめる', value: null },
+      ],
+    });
+    if (!picked) return;
+    recs = monthRecs.filter(r => ownerOf(r) === picked);
+    whoLabel = picked;
+  }
+  if (!recs.length) { alert('対象の領収書がありません'); return; }
+  const fmt = await sheet({
+    title: `${label}・${whoLabel}（${recs.length}件）`,
+    text: '書き出す形を選んでください',
+    buttons: [
+      { label: '📊 Excel だけ', desc: '.xlsx ファイル1つ', value: 'xlsx', primary: true },
+      { label: '🗜️ Excel＋画像を ZIP でまとめる', desc: '画像の名前は Excel の「画像ファイル名」と同じ', value: 'zip' },
+      { label: 'やめる', value: null },
+    ],
+  });
+  if (!fmt) return;
+  busy('Excel を作っています…');
+  await paint();
+  try {
+    const namer = Exporter.uniqueNamer();
+    const rows = recs.map(r => ({
+      date: r.date, amount: r.amount || 0, payee: r.payee || '', category: r.category || '',
+      owner: ownerOf(r), memo: r.memo || '', image: namer(Exporter.baseName(r), '.jpg'), id: r.id,
+    }));
+    const safeWho = whoLabel.replace(/[\\/:*?"<>|\s　]+/g, '');
+    const base = `領収書_${ym}_${safeWho}`;
+    const xlsx = Exporter.makeXlsx(rows, `${label}`);
+    let file;
+    if (fmt === 'xlsx') {
+      file = new File([xlsx], base + '.xlsx', { type: xlsx.type });
+    } else {
+      const entries = [{ name: base + '.xlsx', data: new Uint8Array(await xlsx.arrayBuffer()) }];
+      for (let i = 0; i < rows.length; i++) {
+        busy(`画像を集めています…（${i + 1}/${rows.length}）`);
+        const img = await DB.getBlob(rows[i].id, 'img');
+        if (img) entries.push({ name: rows[i].image, data: new Uint8Array(await img.arrayBuffer()) });
+      }
+      file = new File([Exporter.makeZip(entries)], base + '.zip', { type: 'application/zip' });
+    }
+    busy(false);
+    await offerShare([file], `領収書 ${label}`, HINT_FILE + '\nメールで送ることもできます。');
   } catch (e) {
     showError(e, '書き出し');
   } finally {
@@ -601,6 +917,7 @@ async function saveForm() {
   if (!d.date) { alert('日付を入れてください'); return; }
   const amount = parseAmount(d.amount);
   if (amount === null && !confirm('金額が入っていません。このまま保存しますか？')) return;
+  if (f.mode === 'new' && !state.settings.userName) await ensureName();
   const now = new Date().toISOString();
   busy('保存しています…');
   await paint();
@@ -609,6 +926,7 @@ async function saveForm() {
       const rec = {
         id: newId(), date: d.date, amount: amount || 0, payee: d.payee, category: d.category, memo: d.memo,
         createdAt: now, updatedAt: now, edit: f.edit, blur: f.blur,
+        owner: state.settings.userName || '', deviceId: state.settings.deviceId,
       };
       await DB.saveReceipt(rec, { orig: f.origBlob, img: f.imgBlob, thumb: f.thumbBlob });
       if (d.category) setSetting('lastCategory', d.category);
@@ -654,6 +972,10 @@ async function openRecord(id) {
       data: { date: rec.date, amount: String(rec.amount ?? ''), payee: rec.payee || '', category: rec.category || '', memo: rec.memo || '' },
     };
     openForm();
+    // スタッフから取り込んだ領収書には元の写真がないので「加工をやり直す」は出さない
+    $('#btnRedo').hidden = rec.hasOrig === false;
+    $('#btnViewOrig').hidden = rec.hasOrig === false;
+    if (!isMine(rec)) $('#title').textContent = `領収書の詳細（${ownerOf(rec)}さん）`;
   } catch (e) {
     showError(e, '読み込み');
   } finally {
@@ -730,7 +1052,8 @@ async function renderList() {
   const [y, m] = ym.split('-');
   $('#monthLabel').textContent = `${y}年${Number(m)}月`;
   const all = await DB.allReceipts();
-  const items = all.filter(r => r.date && r.date.startsWith(ym))
+  renderOwnerFilter(all);
+  const items = all.filter(r => r.date && r.date.startsWith(ym) && ownerMatch(r))
     .sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || '').localeCompare(a.createdAt || ''));
   const total = items.reduce((s, r) => s + (r.amount || 0), 0);
   $('#monthTotal').textContent = yen(total);
@@ -751,7 +1074,13 @@ async function renderList() {
     p.textContent = r.payee || '（支払先なし）';
     const sub = document.createElement('div');
     sub.className = 'rec-sub';
-    sub.textContent = `${jpDate(r.date)}　${r.category || '科目なし'}`;
+    sub.textContent = `${jpDate(r.date)}　${r.category || '科目なし'}　👤${ownerOf(r)}`;
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    if (!isMine(r)) { badge.classList.add('imported'); badge.textContent = '取り込み'; }
+    else if (r.sharedAt && (r.updatedAt || '') > r.sharedAt) { badge.classList.add('edited'); badge.textContent = '共有後に修正'; }
+    else if (r.sharedAt) { badge.classList.add('shared'); badge.textContent = '✓共有済み'; }
+    if (badge.textContent) sub.appendChild(badge);
     main.append(p, sub);
     const amt = document.createElement('div');
     amt.className = 'rec-amt';
@@ -772,6 +1101,28 @@ async function renderList() {
       img.src = u;
     }).catch(() => {});
   }
+}
+
+// 登録者の絞り込み（all＝全員 / me＝自分 / それ以外＝その名前）
+function ownerMatch(r) {
+  const f = state.listOwner || 'all';
+  if (f === 'all') return true;
+  if (f === 'me') return isMine(r);
+  return !isMine(r) && (r.owner || '不明') === f;
+}
+
+function renderOwnerFilter(all) {
+  const sel = $('#ownerFilter');
+  const others = [...new Set(all.filter(r => !isMine(r)).map(r => r.owner || '不明'))].sort();
+  const opts = [['all', '全員'], ['me', `自分（${state.settings.userName || '名前未設定'}）`], ...others.map(n => [n, n])];
+  if (!opts.some(o => o[0] === state.listOwner)) state.listOwner = 'all';
+  sel.innerHTML = '';
+  for (const [v, t] of opts) {
+    const o = document.createElement('option');
+    o.value = v; o.textContent = t;
+    sel.appendChild(o);
+  }
+  sel.value = state.listOwner || 'all';
 }
 
 function shiftMonth(delta) {
@@ -805,6 +1156,7 @@ function renderSettings() {
     li.append(name, up, mk('名前変更', 'ren'), mk('削除', 'del', ' danger'));
     ul.appendChild(li);
   });
+  $('#userNameInput').value = state.settings.userName || '';
   $('#blurThreshold').value = state.settings.blurThreshold;
   $('#appVersion').textContent = APP_VERSION;
   renderStorageInfo();
@@ -935,6 +1287,24 @@ function bindEvents() {
   $('#btnOcr').onclick = () => runOcr(true);
   $('#btnShareOne').onclick = () => shareCurrent();
   $('#btnMonthExport').onclick = () => exportMonth();
+  $('#btnExcel').onclick = () => exportExcel();
+  $('#btnShareExport').onclick = () => exportForShare();
+  $('#importInput').addEventListener('change', async e => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    try { await importShare(file); } finally { e.target.value = ''; }
+  });
+  $('#ownerFilter').addEventListener('change', e => {
+    state.listOwner = e.target.value;
+    renderList().catch(err => showError(err, '表示'));
+  });
+  $('#btnHelpHome').onclick = () => openHelp();
+  $('#btnHelpSettings').onclick = () => openHelp();
+  $('#btnSaveName').onclick = async () => {
+    const v = $('#userNameInput').value.trim();
+    if (!v) { alert('名前を入れてください'); return; }
+    try { await saveUserName(v); } catch (e) { showError(e, '保存'); }
+  };
   $('#fAmount').addEventListener('blur', e => { e.target.value = fmtAmountInput(e.target.value); });
   $('#fAmount').addEventListener('focus', e => {
     const n = parseAmount(e.target.value);
@@ -982,7 +1352,25 @@ async function init() {
   $('#appVersion').textContent = APP_VERSION;
   await openTab('home');
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW', e));
+    // 新しい版が届いたら、作業中でなければ自動で読み込み直す（古い画面のまま使わないように）
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloaded) return;
+      const idle = () => !state.cap && !state.form && $('#busy').hidden && $('#sheet').hidden;
+      const tryReload = () => {
+        if (reloaded) return;
+        if (idle()) { reloaded = true; location.reload(); }
+        else setTimeout(tryReload, 3000);
+      };
+      tryReload();
+    });
+    navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(e => console.warn('SW', e));
+  }
+  // はじめて開いたときは名前を聞く
+  if (!state.settings.userName) {
+    const v = await askName(true);
+    if (v) await saveUserName(v);
   }
 }
 

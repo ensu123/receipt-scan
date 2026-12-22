@@ -49,6 +49,67 @@
     </div>
 
     <div class="card summary" id="homeSummary"></div>
+
+    <div class="card">
+      <h2>スタッフとの共有</h2>
+      <div class="stack">
+        <button class="btn col" type="button" id="btnShareExport"><span>📤 共有用に書き出す</span><span class="desc">自分の領収書をまとめて LINE などで送る</span></button>
+        <label class="btn col" for="importInput"><span>📥 スタッフから取り込む</span><span class="desc">受け取ったファイルを選んで読み込む</span></label>
+      </div>
+    </div>
+    <button class="btn" type="button" id="btnHelpHome">📖 使い方（スタッフの方もこちら）</button>
+  </section>
+
+  <!-- 使い方 -->
+  <section class="screen" id="scr-help">
+    <div class="card help">
+      <h2>① ホーム画面に追加する（はじめの1回だけ）</h2>
+      <ol>
+        <li>iPhone の <b>Safari</b> で、教えてもらったアドレスを開きます。</li>
+        <li>画面下の <b>共有ボタン</b>（四角から上向きの矢印）を押します。</li>
+        <li>下にスクロールして <b>「ホーム画面に追加」</b> → 右上の <b>「追加」</b> を押します。</li>
+        <li>ホーム画面にできた <b>「領収書」アイコン</b> から開きます。<br><span class="warn-text">※ これからは必ずアイコンから開いてください。Safari で開くと、保存した領収書が見えません。</span></li>
+        <li>はじめて開くと名前を聞かれるので、<b>自分の名前</b>を入れます（誰の領収書かわかるようにするためです）。</li>
+      </ol>
+    </div>
+    <div class="card help">
+      <h2>② 領収書を撮って保存する</h2>
+      <ol>
+        <li>領収書を <b>暗い色の机や布の上</b> に置き、明るい場所で準備します。</li>
+        <li><b>「📷 カメラで撮影」</b> を押して、真上から撮ります（「写真を使用」を押す）。</li>
+        <li>青い枠が領収書の四隅に合っているか見ます。ずれていたら角の <b>●</b> を指で動かし、<b>「この範囲で補正する」</b> を押します。</li>
+        <li>仕上がりを2本指で広げて、<b>金額・日付・お店の名前が読めるか</b> 確認します。<br>「ブレています」と出たら <b>「撮り直す」</b> を押します。</li>
+        <li><b>「次へ」</b> を押すと、金額と日付が自動で入ります（黄色の欄）。<b>違っていたら直します。</b></li>
+        <li>支払先（お店の名前）と勘定科目を選んで、<b>「保存する」</b> を押します。</li>
+      </ol>
+      <p class="sub">紙の領収書は、保存したあとも捨てずに保管してください。</p>
+    </div>
+    <div class="card help">
+      <h2>③ 共有用に書き出して送る（スタッフの方）</h2>
+      <ol>
+        <li>ホーム画面の <b>「📤 共有用に書き出す」</b> を押します。</li>
+        <li><b>「まだ送っていない分」</b> を選びます（ふつうはこれでOK）。</li>
+        <li><b>「共有画面を開く」</b> → <b>「LINE」</b> を選び、送る相手を選んで送信します。<br><span class="sub">LINE が見当たらないときは、アイコンの列を右にスクロールするか「その他」から選びます。</span></li>
+        <li>送った領収書には一覧で <b>「✓共有済み」</b> の印がつきます。</li>
+      </ol>
+    </div>
+    <div class="card help">
+      <h2>④ スタッフから受け取って取り込む</h2>
+      <ol>
+        <li>LINE で届いたファイルをタップして開き、右上（または下）の <b>共有ボタン</b> → <b>「"ファイル"に保存」</b> を押して保存します。</li>
+        <li>このアプリのホーム画面で <b>「📥 スタッフから取り込む」</b> を押し、保存したファイルを選びます。</li>
+        <li>「〇〇さんの領収書 △件を取り込みますか？」と出たら <b>「取り込む」</b> を押します。</li>
+        <li>同じファイルを2回取り込んでも、同じ領収書が重なることはありません。</li>
+      </ol>
+    </div>
+    <div class="card help">
+      <h2>⑤ まとめて Excel で出す</h2>
+      <ol>
+        <li><b>「📋一覧」</b> で月を選び、<b>「📊 Excelで書き出す」</b> を押します。</li>
+        <li>「全員分」「自分だけ」「登録者を選ぶ」から選びます。</li>
+        <li>「Excelだけ」か「Excel＋画像（ZIP）」を選び、<b>「"ファイル"に保存」</b> やメールで送ります。</li>
+      </ol>
+    </div>
   </section>
 
   <!-- 四隅を合わせる -->
@@ -146,13 +207,28 @@
       <div><span class="sub">この月の合計</span><br><b id="monthTotal">¥0</b></div>
       <div class="sub" id="monthCount"></div>
     </div>
-    <button class="btn" type="button" id="btnMonthExport">📦 この月をまとめて保存</button>
+    <label class="field inline owner-filter">登録者
+      <select id="ownerFilter"></select>
+    </label>
+    <div class="btnrow">
+      <button class="btn" type="button" id="btnExcel">📊 Excelで書き出す</button>
+      <button class="btn" type="button" id="btnMonthExport">📦 まとめて保存</button>
+    </div>
     <ul id="recList" class="rec-list"></ul>
     <p id="listEmpty" class="empty" hidden>この月の領収書はありません</p>
   </section>
 
   <!-- 設定 -->
   <section class="screen" id="scr-settings">
+    <div class="card">
+      <h2>使う人の名前</h2>
+      <p class="sub">領収書を保存するとき「登録者」として記録されます。</p>
+      <div class="add-row">
+        <input type="text" id="userNameInput" placeholder="例：山田">
+        <button class="btn" type="button" id="btnSaveName">保存</button>
+      </div>
+    </div>
+    <button class="btn" type="button" id="btnHelpSettings">📖 使い方</button>
     <div class="card">
       <h2>勘定科目</h2>
       <ul id="catList" class="cat-list"></ul>
@@ -212,5 +288,6 @@
 
 <input type="file" id="camInput" class="vh" accept="image/*" capture="environment">
 <input type="file" id="libInput" class="vh" accept="image/*">
+<input type="file" id="importInput" class="vh" accept=".zip,application/zip,application/x-zip-compressed">
 </body>
 </html>
