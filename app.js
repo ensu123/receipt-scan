@@ -1,7 +1,7 @@
 'use strict';
 /* 画面の動き（撮影 → 四隅 → 仕上がり → 入力 → 保存、一覧、設定） */
 
-const APP_VERSION = '0.5.1';
+const APP_VERSION = '0.5.2';
 const JPEG_QUALITY = 0.92;
 // 古い名前 → マネーフォワードの名前（前の版で保存した科目を読み替える）
 const CATEGORY_RENAME = { '消耗品費': '備品・消耗品費' };
@@ -979,10 +979,20 @@ async function importShare(file) {
     return;
   }
   const nInv = valid.filter(r => r.kind === 'invoice').length;
+  // 別の人が同じ領収書を登録しているかもしれないもの（日付・金額・勘定科目が同じ）
+  const allExisting = [...existing.values()];
+  const dupNew = plan.filter(p => p.kind === 'new' && findDupes(allExisting, {
+    id: p.r.id, date: p.r.date, amount: Number(p.r.amount) || 0, category: CATEGORY_RENAME[p.r.category] || String(p.r.category || ''),
+  }).length);
+  const dupText = dupNew.length
+    ? `\n\n⚠️ 日付・金額・勘定科目が同じものが、すでに${dupNew.length}件あります：\n` +
+      dupNew.slice(0, 5).map(p => `・${jpDate(p.r.date)} ${yen(p.r.amount)} ${p.r.payee || ''}`).join('\n') +
+      '\n取り込んだあと、一覧で二重になっていないか確認してください。'
+    : '';
   const ok = await sheet({
     title: `${from}さんの${nInv ? '領収書・請求書' : '領収書'} ${valid.length}件（合計 ${yen(total)}）を取り込みますか？`,
     text: (nInv ? `うち請求書：${nInv}件\n` : '') +
-      `新しく追加：${nNew}件\n内容を更新：${nUpd}件` + (nSkip ? `\n取り込み済み（そのまま）：${nSkip}件` : ''),
+      `新しく追加：${nNew}件\n内容を更新：${nUpd}件` + (nSkip ? `\n取り込み済み（そのまま）：${nSkip}件` : '') + dupText,
     buttons: [
       { label: '📥 取り込む', value: true, primary: true },
       { label: 'やめる', value: false },
@@ -1290,6 +1300,29 @@ function isFormDirty() {
   return contentChanged(r, d) || (d.paidAt || '') !== (r.paidAt || '');
 }
 
+// 同じ日付・金額・勘定科目のもの（自分自身は除く）
+function findDupes(all, { id, date, amount, category }) {
+  if (!date || !amount) return [];
+  return all.filter(r => r.id !== id && r.date === date && (r.amount || 0) === amount && (r.category || '') === (category || ''));
+}
+
+// 重なりがあれば注意を1回だけ出す → 保存してよければ true
+async function confirmDupes(dupes, d, amount) {
+  if (!dupes.length) return true;
+  const lines = dupes.slice(0, 5).map(r =>
+    `・${kindWord(kindOf(r))}　${r.payee || '（名前なし）'}　👤${ownerOf(r)}${r.memo ? '　' + r.memo.slice(0, 20) : ''}`);
+  if (dupes.length > 5) lines.push(`ほか ${dupes.length - 5}件`);
+  const ok = await sheet({
+    title: `⚠️ 同じ日付・金額・勘定科目のものが、すでに${dupes.length}件あります`,
+    text: `${jpDate(d.date)}　${yen(amount)}　${d.category || '科目なし'}\n\n${lines.join('\n')}\n\n同じ領収書を2回保存していないか確認してください。\n（携帯の保証金を何台分かまとめて払ったときなど、別のものならそのまま保存してください）`,
+    buttons: [
+      { label: '別のものなので保存する', value: true, primary: true },
+      { label: 'やめて確認する', value: false },
+    ],
+  });
+  return !!ok;
+}
+
 function closeForm() {
   state.form = null;
   if (state.formUrl) { URL.revokeObjectURL(state.formUrl); state.formUrl = null; }
@@ -1305,6 +1338,14 @@ async function saveForm() {
   const amount = parseAmount(d.amount);
   if (amount === null && !confirm('金額が入っていません。このまま保存しますか？')) return;
   const kindFields = { kind: d.kind, dueDate: inv ? d.dueDate : '', paidAt: inv ? (d.paidAt || '') : '' };
+  // 二重登録の注意（新しく保存するとき／日付・金額・科目を変えたときだけ）
+  const keyChanged = f.mode === 'new' || d.date !== f.record.date || amount !== f.record.amount || d.category !== (f.record.category || '');
+  if (keyChanged) {
+    let dupes = [];
+    try { dupes = findDupes(await DB.allReceipts(), { id: f.record && f.record.id, date: d.date, amount, category: d.category }); }
+    catch (e) { console.error(e); }
+    if (!(await confirmDupes(dupes, d, amount))) return;
+  }
   if (f.mode === 'new' && !state.settings.userName) await ensureName();
   const now = new Date().toISOString();
   busy('保存しています…');
