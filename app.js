@@ -1,7 +1,7 @@
 'use strict';
 /* 画面の動き（撮影 → 四隅 → 仕上がり → 入力 → 保存、一覧、設定） */
 
-const APP_VERSION = '0.5.0';
+const APP_VERSION = '0.5.1';
 const JPEG_QUALITY = 0.92;
 // 古い名前 → マネーフォワードの名前（前の版で保存した科目を読み替える）
 const CATEGORY_RENAME = { '消耗品費': '備品・消耗品費' };
@@ -851,15 +851,34 @@ async function exportForShare() {
       .sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || '').localeCompare(b.createdAt || ''));
   } catch (e) { showError(e, '読み込み'); return; }
   if (!mine.length) { alert('まだ領収書が保存されていません'); return; }
+  const isNotSent = r => !r.sharedAt || (r.updatedAt || '') > r.sharedAt;
+  const sum = list => yen(list.reduce((s, r) => s + (r.amount || 0), 0));
+  // ① 種類を選ぶ（現金の領収書／請求書／両方）
+  const nsR = mine.filter(r => !isInvoice(r) && isNotSent(r));
+  const nsI = mine.filter(r => isInvoice(r) && isNotSent(r));
+  const kindChoice = await sheet({
+    title: '共有用に書き出す',
+    text: 'どちらを送りますか？',
+    buttons: [
+      { label: '🧾 現金の領収書', desc: `まだ送っていない分：${nsR.length}件（${sum(nsR)}）`, value: 'receipt', primary: true },
+      { label: '📄 請求書（あとで振込）', desc: `まだ送っていない分：${nsI.length}件（${sum(nsI)}）`, value: 'invoice' },
+      { label: '🗂️ 両方まとめて', desc: `まだ送っていない分：${nsR.length + nsI.length}件`, value: 'both' },
+      { label: 'やめる', value: null },
+    ],
+  });
+  if (!kindChoice) return;
+  if (kindChoice !== 'both') mine = mine.filter(r => kindOf(r) === kindChoice);
+  const what = kindChoice === 'receipt' ? '現金の領収書' : kindChoice === 'invoice' ? '請求書' : '領収書・請求書';
+  if (!mine.length) { alert(`${what}はまだ保存されていません`); return; }
+  // ② 範囲を選ぶ
   const ym = state.screen === 'list' && state.listMonth ? state.listMonth : ymOf(todayStr());
   const [y, m] = ym.split('-');
   const monthLabel = `${y}年${Number(m)}月`;
-  const notSent = mine.filter(r => !r.sharedAt || (r.updatedAt || '') > r.sharedAt);
+  const notSent = mine.filter(isNotSent);
   const inMonth = mine.filter(r => r.date.startsWith(ym));
-  const sum = list => yen(list.reduce((s, r) => s + (r.amount || 0), 0));
   const choice = await sheet({
-    title: '共有用に書き出す',
-    text: 'どれを送りますか？（領収書と請求書の両方が入ります）',
+    title: `${what}を書き出す`,
+    text: 'どの分を送りますか？',
     buttons: [
       { label: '🆕 まだ送っていない分', desc: `前回の書き出し以降に登録・修正したもの：${notSent.length}件（${sum(notSent)}）`, value: 'new', primary: true },
       { label: `📅 ${monthLabel}の分`, desc: `${inMonth.length}件（${sum(inMonth)}）`, value: 'month' },
@@ -869,7 +888,7 @@ async function exportForShare() {
   });
   if (!choice) return;
   const recs = choice === 'new' ? notSent : choice === 'month' ? inMonth : mine;
-  if (!recs.length) { alert('送る領収書がありません'); return; }
+  if (!recs.length) { alert(`送る${what}がありません`); return; }
   busy('まとめています…');
   await paint();
   let file;
@@ -898,14 +917,15 @@ async function exportForShare() {
     };
     entries.unshift({ name: 'receipt-scan.json', data: enc.encode(JSON.stringify(manifest)) });
     const name = state.settings.userName.replace(/[\\/:*?"<>|\s　]+/g, '');
-    file = new File([Exporter.makeZip(entries)], `領収書共有_${name}_${compactDate(new Date())}.zip`, { type: 'application/zip' });
+    const prefix = kindChoice === 'invoice' ? '請求書共有' : kindChoice === 'receipt' ? '領収書共有' : '領収書請求書共有';
+    file = new File([Exporter.makeZip(entries)], `${prefix}_${name}_${compactDate(new Date())}.zip`, { type: 'application/zip' });
   } catch (e) {
     busy(false);
     showError(e, '書き出し');
     return;
   }
   busy(false);
-  const res = await offerShare([file], `領収書（${state.settings.userName}）`, HINT_LINE);
+  const res = await offerShare([file], `${what}（${state.settings.userName}）`, HINT_LINE);
   if (res === 'shared' || res === 'downloaded') {
     const now = new Date().toISOString();
     for (const r of recs) await DB.saveReceipt(Object.assign({}, r, { sharedAt: now }), {});
