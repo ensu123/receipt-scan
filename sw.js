@@ -4,7 +4,7 @@
  * ネットにつながっているときは常に最新のファイルを取りに行き、
  * つながらないときは保存しておいたファイルを使う。
  */
-const CACHE = 'receipt-scan-v5';
+const CACHE = 'receipt-scan-v6';
 const ASSETS = [
   './', './index.html', './style.css', './app.js', './db.js', './imaging.js', './zoom.js', './corners.js',
   './ocr.js', './export.js', './guide.json',

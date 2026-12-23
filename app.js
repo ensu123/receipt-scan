@@ -1,7 +1,7 @@
 'use strict';
 /* 画面の動き（撮影 → 四隅 → 仕上がり → 入力 → 保存、一覧、設定） */
 
-const APP_VERSION = '0.5.2';
+const APP_VERSION = '0.5.3';
 const JPEG_QUALITY = 0.92;
 // 古い名前 → マネーフォワードの名前（前の版で保存した科目を読み替える）
 const CATEGORY_RENAME = { '消耗品費': '備品・消耗品費' };
@@ -551,6 +551,7 @@ function updateResultControls() {
   const th = Number(state.settings.blurThreshold) || 0;
   $('#blurWarn').hidden = !(cap.blur !== null && cap.blur < th);
   $('#btnRetake').hidden = cap.purpose === 'redo';
+  $('#btnImageOnly').hidden = cap.purpose === 'redo';
   $('#sharpScore').textContent = cap.blur === null
     ? '（鮮明度：判定できず）'
     : `（鮮明度 ${cap.blur}／${cap.outSize.w}×${cap.outSize.h}px）`;
@@ -776,6 +777,36 @@ async function shareRecord(id) {
     const file = new File([img], Exporter.baseName(rec) + '.jpg', { type: 'image/jpeg' });
     await offerShare([file], '領収書', HINT_PHOTO);
   } catch (e) { showError(e, '保存'); }
+}
+
+// 仕上がり画面の「画像だけ保存」：通帳など、記録はせず画像だけほしいとき
+function scanFileName() {
+  const d = new Date();
+  const p = n => String(n).padStart(2, '0');
+  return `スキャン_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.jpg`;
+}
+
+async function saveImageOnly() {
+  const cap = state.cap;
+  if (!cap || !cap.outBlob) return;
+  const file = new File([cap.outBlob], scanFileName(), { type: 'image/jpeg' });
+  let res;
+  try {
+    // ボタンを押した直後に共有画面を開く（iPhone はこうしないと開かない）
+    res = await Exporter.shareNow([file], 'スキャン');
+    if (res === 'retry') res = await offerShare([file], 'スキャン', HINT_PHOTO);
+    else afterShare(res);
+  } catch (e) { showError(e, '保存'); return; }
+  if (res !== 'shared' && res !== 'downloaded') return; // やめたときは仕上がり画面のまま
+  await sheet({
+    title: '画像を保存しました',
+    text: '続けて次のページをスキャンできます。',
+    buttons: [
+      { label: '📷 続けてスキャン', primary: true, onClick: () => { discardCap(); state.form = null; show('home'); $('#camInput').click(); } },
+      { label: '🏠 ホームにもどる', onClick: () => { discardCap(); state.form = null; show('home'); } },
+      { label: '↩ この画像にもどる', value: 'stay' },
+    ],
+  });
 }
 
 // 「この月をまとめて保存」
@@ -1843,6 +1874,7 @@ function bindEvents() {
     show('home');
     $('#camInput').click();
   };
+  $('#btnImageOnly').onclick = () => saveImageOnly();
   $('#btnResultNext').onclick = () => resultNext();
 
   $('#fAmount').addEventListener('input', () => { markUser('amount'); renderOcrUi(); });
